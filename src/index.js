@@ -21,7 +21,7 @@ const DB_DIR = path.resolve("data");
 const DB_FILE = path.join(DB_DIR, "db.json");
 fs.mkdirSync(DB_DIR, { recursive: true });
 
-const emptyDb = () => ({ seq: 0, users: {}, admins: [], groups: [], lessons: [], exams: [], sessions: {}, holidays: [], roster: [], requests: [], sent: {} });
+const emptyDb = () => ({ seq: 0, users: {}, admins: [], groups: [], lessons: [], exams: [], sessions: {}, holidays: [], roster: [], requests: [], chats: [], sent: {} });
 let db = emptyDb();
 if (fs.existsSync(DB_FILE)) {
   try {
@@ -140,6 +140,7 @@ function findStudents(query) {
   }
   return res.sort((a, b) => a.extra - b.extra).slice(0, 6).map((x) => x.r);
 }
+const chatsOf = (gid) => db.chats.filter((c) => c.group === gid);
 const allAdminIds = () => [...new Set([...ENV_ADMINS, ...db.admins])];
 
 // ───────────────────────── Matn tuzuvchilar ─────────────────────────
@@ -250,12 +251,15 @@ async function askGroup(ctx) {
   return ctx.reply("Guruhingizni tanlang:", { reply_markup: groupPicker() });
 }
 async function withGroup(ctx, fn) {
+  const linked = db.chats.find((c) => c.id === ctx.chat?.id);
+  if (linked) return fn({ id: ctx.from.id, group: linked.group, remind: false });
   const u = db.users[ctx.from.id] ?? upsertUser(ctx);
   if (!u.group) return askGroup(ctx);
   return fn(u);
 }
 
 bot.command("start", async (ctx) => {
+  if (ctx.chat.type !== "private") return ctx.reply("Jadvalni ko'rish uchun botga shaxsiy chatda /start yozing.");
   const u = upsertUser(ctx);
   await ctx.reply(`Assalomu alaykum, <b>${esc(ctx.from.first_name)}</b>! 👋\nJadvalni pastdagi tugmalar orqali ko'ring.`, {
     ...html,
@@ -346,6 +350,33 @@ bot.callbackQuery("s:group", async (ctx) => {
   await askGroup(ctx);
 });
 
+// ───────────────────────── Telegram guruh chatlarini ulash ─────────────────────────
+bot.command("ulash", async (ctx) => {
+  if (ctx.chat.type === "private") return ctx.reply("Bu buyruqni guruh chatida yozing: botni guruhga qo'shing va shu yerda /ulash yuboring.");
+  if (!isAdmin(ctx.from?.id)) return ctx.reply("⛔ Chatni faqat bot adminlari ulay oladi.");
+  if (!db.groups.length) return ctx.reply("Avval botda guruh yarating (🔧 Admin → ➕ Guruh qo'shish).");
+  const kb = new InlineKeyboard();
+  db.groups.forEach((g) => kb.text(g.name, `c:${g.id}`).row());
+  return ctx.reply("Bu chat qaysi guruh jadvaliga ulansin?", { reply_markup: kb });
+});
+bot.callbackQuery(/^c:(\d+)$/, async (ctx) => {
+  if (!isAdmin(ctx.from.id)) return ctx.answerCallbackQuery({ text: "⛔ Ruxsat yo'q", show_alert: true });
+  const g = db.groups.find((x) => x.id === Number(ctx.match[1]));
+  const chat = ctx.callbackQuery.message?.chat;
+  if (!g || !chat) return ctx.answerCallbackQuery();
+  db.chats = db.chats.filter((c) => c.id !== chat.id);
+  db.chats.push({ id: chat.id, group: g.id, title: chat.title || "" });
+  save();
+  await ctx.answerCallbackQuery({ text: "Ulandi ✅" });
+  await ctx.editMessageText(`✅ Bu chat <b>${esc(g.name)}</b> guruhiga ulandi.\nEndi dars, imtihon va sessiya eslatmalari shu yerga keladi.\n\nBuyruqlar: /bugun /ertaga /hafta /imtihon`, html);
+});
+bot.command("uzish", async (ctx) => {
+  if (ctx.chat.type === "private" || !isAdmin(ctx.from?.id)) return;
+  db.chats = db.chats.filter((c) => c.id !== ctx.chat.id);
+  save();
+  return ctx.reply("Bu chat eslatmalardan uzildi.");
+});
+
 // ───────────────────────── Admin (tugmalar va qadamma-qadam so'rovlar) ─────────────────────────
 const adminOnly = async (ctx, next) => {
   if (!isAdmin(ctx.from?.id)) return ctx.reply("⛔ Bu bo'lim faqat adminlar uchun.");
@@ -357,7 +388,8 @@ const adminMenuKb = () =>
     .text("🎓 Sessiya sanasi", "a:session").text("🏖 Dam olish kuni", "a:holiday").row()
     .text("📢 E'lon yuborish", "a:bc").text("🗑 O'chirish", "a:del").row()
     .text("➕ Guruh qo'shish", "a:group").text("👤 Admin qo'shish", "a:admin").row()
-    .text("📥 Talabalar ro'yxati", "a:roster").text("📊 Statistika", "a:stats");
+    .text("📥 Talabalar ro'yxati", "a:roster").text("📊 Statistika", "a:stats").row()
+    .text("💬 Guruh chatlari", "a:chats");
 const openAdmin = (ctx) => ctx.reply("🔧 <b>Admin paneli</b>\nNimani qilamiz?", { ...html, reply_markup: adminMenuKb() });
 bot.command("admin", adminOnly, openAdmin);
 bot.hears("🔧 Admin", adminOnly, openAdmin);
@@ -505,6 +537,22 @@ bot.callbackQuery(/^a:(.+)$/, async (ctx) => {
     case "holiday":
       start("holiday", "name");
       return ask("Dam olish kuni nomini yozing.\nMasalan: <code>Navro'z</code>");
+
+    case "chats": {
+      const kb = new InlineKeyboard();
+      db.chats.forEach((c) => kb.text(`🗑 ${c.title || c.id} → ${groupName(c.group)}`.slice(0, 60), `a:cdel:${c.id}`).row());
+      kb.text("🔧 Menyu", "a:menu");
+      return ask(
+        "💬 <b>Ulangan guruh chatlari</b>\n" +
+          (db.chats.length ? "Uzish uchun bosing:" : "Hozircha yo'q.") +
+          "\n\nUlash: botni Telegram guruhiga qo'shing (admin qiling) va guruhda <code>/ulash</code> yozing.",
+        kb
+      );
+    }
+    case "cdel":
+      db.chats = db.chats.filter((c) => c.id !== Number(a));
+      save();
+      return ask("🗑 Chat uzildi.", adminMenuKb());
 
     case "roster":
       start("roster", "file");
@@ -693,7 +741,9 @@ bot.on("message:text", async (ctx) => {
       const users = d.group === "all" ? Object.values(db.users).filter((u) => !u.blocked) : groupUsers(Number(d.group));
       let sent = 0;
       for (const u of users) if (await safeSend(u.id, `📢 <b>E'lon</b>\n\n${esc(text)}`)) sent++;
-      return done(`✅ Yuborildi: ${sent}/${users.length}`);
+      const chats = d.group === "all" ? db.chats : chatsOf(Number(d.group));
+      for (const c of chats) await safeSend(c.id, `📢 <b>E'lon</b>\n\n${esc(text)}`);
+      return done(`✅ Yuborildi: ${sent}/${users.length}` + (chats.length ? ` (+ ${chats.length} ta guruh chati)` : ""));
     }
 
     case "holiday:name":
@@ -738,6 +788,9 @@ async function safeSend(chatId, text) {
     if (e.error_code === 403 && db.users[chatId]) {
       db.users[chatId].blocked = true; // bot bloklangan
       save();
+    } else if (db.chats.some((c) => c.id === chatId) && (e.error_code === 403 || /chat not found/i.test(e.description || ""))) {
+      db.chats = db.chats.filter((c) => c.id !== chatId); // bot guruhdan chiqarilgan
+      save();
     } else console.error("Yuborib bo'lmadi:", chatId, e.description || e.message);
     return false;
   }
@@ -770,6 +823,9 @@ async function tick() {
       for (const u of groupUsers(g.id).filter((x) => x.remind)) {
         if (once(`D:${u.id}:${today}`)) await safeSend(u.id, "☀️ <b>Xayrli tong!</b>\n\n" + dayText(g.id, now));
       }
+      for (const c of chatsOf(g.id)) {
+        if (once(`DC:${c.id}:${today}`)) await safeSend(c.id, "☀️ <b>Bugun darslar bor!</b>\n\n" + dayText(g.id, now));
+      }
     }
   }
 
@@ -781,6 +837,9 @@ async function tick() {
       for (const u of groupUsers(l.group).filter((x) => x.remind)) {
         if (once(`L:${l.id}:${u.id}:${today}`))
           await safeSend(u.id, `⏰ <b>${diff} daqiqadan so'ng dars</b>\n\n${lessonLine(l)}`);
+      }
+      for (const c of chatsOf(l.group)) {
+        if (once(`LC:${l.id}:${c.id}:${today}`)) await safeSend(c.id, `⏰ <b>${diff} daqiqadan so'ng dars</b>\n\n${lessonLine(l)}`);
       }
     }
   }
@@ -796,6 +855,9 @@ async function tick() {
         if (once(`E:${e.id}:${u.id}:${left}`))
           await safeSend(u.id, `📝 <b>Imtihon eslatmasi — ${when}</b>\n\n${examLine(e)}`);
       }
+      for (const c of chatsOf(e.group)) {
+        if (once(`EC:${e.id}:${c.id}:${left}`)) await safeSend(c.id, `📝 <b>Imtihon eslatmasi — ${when}</b>\n\n${examLine(e)}`);
+      }
     }
 
     // 3b) Dam olish kuni: 1 kun oldin va birinchi kuni
@@ -806,6 +868,9 @@ async function tick() {
       for (const u of Object.values(db.users).filter((x) => x.remind && !x.blocked)) {
         if (once(`H:${h.id}:${u.id}:${left}`)) await safeSend(u.id, `🏖 <b>Dam olish kuni — ${msg}</b>\n\n${holLine(h)}`);
       }
+      for (const c of db.chats) {
+        if (once(`HC:${h.id}:${c.id}:${left}`)) await safeSend(c.id, `🏖 <b>Dam olish kuni — ${msg}</b>\n\n${holLine(h)}`);
+      }
     }
 
     // 4) Sessiya boshlanishi: 7 kun, 1 kun oldin va birinchi kuni
@@ -815,6 +880,9 @@ async function tick() {
       for (const u of groupUsers(Number(gid)).filter((x) => x.remind)) {
         if (once(`S:${gid}:${u.id}:${left}`))
           await safeSend(u.id, "🎓 <b>Sessiya yaqinlashmoqda!</b>\n\n" + sessionText(Number(gid)));
+      }
+      for (const c of chatsOf(Number(gid))) {
+        if (once(`SC:${gid}:${c.id}:${left}`)) await safeSend(c.id, "🎓 <b>Sessiya yaqinlashmoqda!</b>\n\n" + sessionText(Number(gid)));
       }
     }
   }
