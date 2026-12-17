@@ -21,7 +21,7 @@ const DB_DIR = path.resolve("data");
 const DB_FILE = path.join(DB_DIR, "db.json");
 fs.mkdirSync(DB_DIR, { recursive: true });
 
-const emptyDb = () => ({ seq: 0, users: {}, admins: [], groups: [], lessons: [], exams: [], sessions: {}, holidays: [], sent: {} });
+const emptyDb = () => ({ seq: 0, users: {}, admins: [], groups: [], lessons: [], exams: [], sessions: {}, holidays: [], roster: [], requests: [], sent: {} });
 let db = emptyDb();
 if (fs.existsSync(DB_FILE)) {
   try {
@@ -102,6 +102,46 @@ function holidaysText() {
   return list.length ? "🏖 <b>Dam olish kunlari</b>\n\n" + list.map(holLine).join("\n") : "🏖 Rejalashtirilgan dam olish kunlari yo'q.";
 }
 
+// ───────────────────────── Talabalar ro'yxati (HEMIS ID) ─────────────────────────
+/** Ismni solishtirish uchun: kichik harf, tutuq belgilari olib tashlanadi, ö→o, ş→sh, ç→ch, ğ→g */
+const normName = (s) =>
+  String(s || "")
+    .toLowerCase()
+    .replace(/[\u02BB\u02BC\u2018\u2019\u0060\u00B4']/g, "")
+    .replace(/\u00F6/g, "o").replace(/\u015F/g, "sh").replace(/\u00E7/g, "ch").replace(/\u011F/g, "g")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+
+/** "Ism Familya;HEMIS ID" ko'rinishidagi CSV matnini o'qiydi */
+function parseRoster(text) {
+  const out = [];
+  const seen = new Set();
+  for (const line of text.replace(/^\uFEFF/, "").split(/\r?\n/)) {
+    const sep = line.includes(";") ? ";" : line.includes("\t") ? "\t" : ",";
+    const cols = line.split(sep).map((c) => c.trim().replace(/^"|"$/g, ""));
+    if (cols.length < 2) continue;
+    const name = cols[0];
+    const hemis = cols[cols.length - 1];
+    if (!/^\d{6,}$/.test(hemis) || name.length < 4 || seen.has(hemis)) continue;
+    seen.add(hemis);
+    out.push({ name, hemis });
+  }
+  return out;
+}
+/** Ism-familya bo'yicha qidirish. Kamida 2 ta so'z kerak; aks holda null */
+function findStudents(query) {
+  const qt = normName(query).split(" ").filter((t) => t.length >= 2);
+  if (qt.length < 2) return null;
+  const res = [];
+  for (const r of db.roster) {
+    const nt = normName(r.name).split(" ");
+    if (qt.every((q) => nt.some((t) => t === q || (q.length >= 4 && t.startsWith(q))))) res.push({ r, extra: nt.length });
+    if (res.length >= 40) break;
+  }
+  return res.sort((a, b) => a.extra - b.extra).slice(0, 6).map((x) => x.r);
+}
+const allAdminIds = () => [...new Set([...ENV_ADMINS, ...db.admins])];
+
 // ───────────────────────── Matn tuzuvchilar ─────────────────────────
 const lessonLine = (l, i) =>
   `${i != null ? i + ". " : ""}<b>${esc(l.label)}</b> — ${esc(l.subject)}` +
@@ -169,18 +209,23 @@ const bot = new Bot(TOKEN);
 const html = { parse_mode: "HTML" };
 const flow = new Map(); // adminning joriy bosqichi: id -> { type, step, data }
 
-const MENU_LABELS = ["📅 Bugun", "📆 Ertaga", "🗓 Hafta", "📝 Imtihon va sessiya", "⚙️ Sozlamalar", "🔧 Admin"];
+const MENU_LABELS = ["📅 Bugun", "📆 Ertaga", "🗓 Hafta", "📝 Imtihon va sessiya", "🆔 HEMIS ID", "⚙️ Sozlamalar", "🔧 Admin"];
+const sflow = new Map(); // talabaning joriy bosqichi (ism yozish)
 function menuFor(id) {
   const kb = new Keyboard()
     .text("📅 Bugun").text("📆 Ertaga").text("🗓 Hafta").row()
-    .text("📝 Imtihon va sessiya").text("⚙️ Sozlamalar");
+    .text("📝 Imtihon va sessiya").text("🆔 HEMIS ID").row()
+    .text("⚙️ Sozlamalar");
   if (isAdmin(id)) kb.row().text("🔧 Admin");
   return kb.resized();
 }
 // Menyu tugmasi yoki buyruq bosilsa, davom etayotgan admin jarayoni bekor bo'ladi
 bot.use((ctx, next) => {
   const t = ctx.message?.text;
-  if (t && ctx.from && (t.startsWith("/") || MENU_LABELS.includes(t))) flow.delete(ctx.from.id);
+  if (t && ctx.from && (t.startsWith("/") || MENU_LABELS.includes(t))) {
+    flow.delete(ctx.from.id);
+    sflow.delete(ctx.from.id);
+  }
   return next();
 });
 
@@ -261,6 +306,18 @@ bot.hears("📝 Imtihon va sessiya", sendExams);
 bot.command("imtihon", sendExams);
 bot.command("sessiya", sendExams);
 
+bot.hears("🆔 HEMIS ID", async (ctx) => {
+  const u = db.users[ctx.from.id] ?? upsertUser(ctx);
+  if (u.hemis) return ctx.reply(`🆔 Sizning HEMIS ID: <code>${u.hemis}</code>`, html);
+  if (!db.roster.length) return ctx.reply("Talabalar ro'yxati hali yuklanmagan. Keyinroq urinib ko'ring.");
+  if (db.requests.some((r) => r.userId === u.id && r.status === "pending"))
+    return ctx.reply("⏳ So'rovingiz admin tomonidan ko'rib chiqilmoqda.");
+  if (db.requests.filter((r) => r.userId === u.id && Date.now() - r.at < 86400e3).length >= 3)
+    return ctx.reply("Bugun juda ko'p so'rov yuborildi. Ertaga urinib ko'ring.");
+  sflow.set(u.id, "name");
+  return ctx.reply("Ism va familiyangizni yozing.\nMasalan: <code>Abdumalikov Sorustam</code>", html);
+});
+
 function settingsView(u) {
   return {
     text: `⚙️ <b>Sozlamalar</b>\nGuruh: <b>${esc(groupName(u.group))}</b>`,
@@ -300,7 +357,7 @@ const adminMenuKb = () =>
     .text("🎓 Sessiya sanasi", "a:session").text("🏖 Dam olish kuni", "a:holiday").row()
     .text("📢 E'lon yuborish", "a:bc").text("🗑 O'chirish", "a:del").row()
     .text("➕ Guruh qo'shish", "a:group").text("👤 Admin qo'shish", "a:admin").row()
-    .text("📊 Statistika", "a:stats");
+    .text("📥 Talabalar ro'yxati", "a:roster").text("📊 Statistika", "a:stats");
 const openAdmin = (ctx) => ctx.reply("🔧 <b>Admin paneli</b>\nNimani qilamiz?", { ...html, reply_markup: adminMenuKb() });
 bot.command("admin", adminOnly, openAdmin);
 bot.hears("🔧 Admin", adminOnly, openAdmin);
@@ -346,7 +403,7 @@ function statsText() {
     `👥 Jami foydalanuvchi: ${users.length}\n✅ Faol: ${active.length}\n🚫 Botni bloklagan: ${users.length - active.length}\n` +
     `🔔 Eslatma yoqilgan: ${active.filter((u) => u.remind).length}\n🆕 Oxirgi 7 kunda qo'shilgan: ${week}\n` +
     `❓ Guruhsiz: ${active.filter((u) => !u.group).length}\n\n<b>Guruhlar bo'yicha:</b>\n${byGroup}\n\n` +
-    `📚 Darslar: ${db.lessons.length}\n📝 Imtihonlar: ${db.exams.length}\n🏖 Dam olish kunlari: ${db.holidays.length}`
+    `🆔 Talabalar ro'yxatida: ${db.roster.length}\n📚 Darslar: ${db.lessons.length}\n📝 Imtihonlar: ${db.exams.length}\n🏖 Dam olish kunlari: ${db.holidays.length}`
   );
 }
 async function showHolDel(ctx) {
@@ -449,6 +506,12 @@ bot.callbackQuery(/^a:(.+)$/, async (ctx) => {
       start("holiday", "name");
       return ask("Dam olish kuni nomini yozing.\nMasalan: <code>Navro'z</code>");
 
+    case "roster":
+      start("roster", "file");
+      return ask(
+        `📥 Talabalar ro'yxatini <b>CSV fayl</b> qilib shu chatga yuboring.\nFormat: har qatorda <code>Ism Familya;HEMIS ID</code>\n\nHozir ro'yxatda: ${db.roster.length} ta`
+      );
+
     case "group":
       start("group", "name");
       return ask("Yangi guruh nomini yozing.\nMasalan: <code>Marketing 26-03</code>");
@@ -474,9 +537,83 @@ bot.callbackQuery(/^a:(.+)$/, async (ctx) => {
   }
 });
 
+// HEMIS so'rovini tasdiqlash / rad etish
+bot.callbackQuery(/^h:(ok|fo|no):(\d+)(?::(\d+))?$/, async (ctx) => {
+  if (!isAdmin(ctx.from.id)) return ctx.answerCallbackQuery({ text: "⛔ Ruxsat yo'q" });
+  const [, act, rid, hemis] = ctx.match;
+  const req = db.requests.find((r) => r.id === Number(rid));
+  if (!req || req.status !== "pending")
+    return ctx.answerCallbackQuery({ text: "Bu so'rov allaqachon ko'rib chiqilgan", show_alert: true });
+  await ctx.answerCallbackQuery();
+  const edit = (t, kb) => ctx.editMessageText(t, { ...html, reply_markup: kb }).catch(() => {});
+  if (act === "no") {
+    req.status = "rejected";
+    save();
+    await safeSend(req.userId, "❌ So'rovingiz rad etildi. Ism-familiyangizni to'liq va to'g'ri yozib, qayta urinib ko'ring.");
+    return edit(`❌ Rad etildi: ${esc(req.userName)} (${esc(req.query)})`);
+  }
+  const r = db.roster.find((x) => x.hemis === hemis);
+  if (!r) return edit("Talaba ro'yxatda topilmadi.");
+  if (act === "ok" && r.sentTo && r.sentTo !== req.userId) {
+    return edit(
+      `⚠️ <b>${esc(r.name)}</b> uchun HEMIS ID avval boshqa Telegram akkauntga yuborilgan.\nBaribir yuboramizmi?`,
+      new InlineKeyboard().text("✅ Baribir yuborish", `h:fo:${rid}:${hemis}`).row().text("❌ Rad etish", `h:no:${rid}`)
+    );
+  }
+  req.status = "approved";
+  r.sentTo = req.userId;
+  if (db.users[req.userId]) db.users[req.userId].hemis = r.hemis;
+  save();
+  await safeSend(req.userId, `✅ So'rovingiz tasdiqlandi.\n\n<b>${esc(r.name)}</b>\nHEMIS ID: <code>${r.hemis}</code>`);
+  return edit(`✅ Tasdiqlandi: <b>${esc(r.name)}</b> → ${esc(req.userName)}`);
+});
+
+// Talabalar ro'yxatini (CSV) qabul qilish
+bot.on("message:document", async (ctx) => {
+  const f = flow.get(ctx.from.id);
+  if (!f || f.type !== "roster" || !isAdmin(ctx.from.id)) return;
+  if ((ctx.message.document.file_size || 0) > 5_000_000) return ctx.reply("❌ Fayl juda katta.", withCancel);
+  try {
+    const file = await ctx.getFile();
+    const res = await fetch(`https://api.telegram.org/file/bot${TOKEN}/${file.file_path}`);
+    const rows = parseRoster(await res.text());
+    if (!rows.length) return ctx.reply("❌ Fayldan ma'lumot o'qilmadi. Format: <code>Ism Familya;HEMIS ID</code>", withCancel);
+    const old = new Map(db.roster.map((r) => [r.hemis, r.sentTo]));
+    db.roster = rows.map((r) => ({ ...r, sentTo: old.get(r.hemis) }));
+    save();
+    flow.delete(ctx.from.id);
+    return ctx.reply(`✅ Ro'yxat yuklandi: ${rows.length} ta talaba.`, { ...html, reply_markup: adminMenuKb() });
+  } catch (e) {
+    console.error("Ro'yxatni o'qib bo'lmadi:", e.message);
+    return ctx.reply("❌ Faylni o'qib bo'lmadi. Qayta yuboring.", withCancel);
+  }
+});
+
 // Admin yozgan matnlar — joriy bosqichga qarab
 bot.on("message:text", async (ctx) => {
   const uid = ctx.from.id;
+  if (sflow.has(uid)) {
+    sflow.delete(uid);
+    const q = ctx.message.text.trim();
+    const found = findStudents(q);
+    if (!found) return ctx.reply("Ism va familiyani to'liq yozing (kamida 2 ta so'z). Qayta urinish: 🆔 HEMIS ID");
+    const u = db.users[uid] ?? upsertUser(ctx);
+    const req = {
+      id: nextId(), userId: uid, query: q, status: "pending", at: Date.now(),
+      userName: `${u.name}${u.username ? " @" + u.username : ""}`,
+    };
+    db.requests.push(req);
+    save();
+    await ctx.reply("✅ So'rov adminga yuborildi. Tasdiqlansa, HEMIS ID shu yerga keladi.");
+    const kb = new InlineKeyboard();
+    found.forEach((r) => kb.text(`${r.sentTo && r.sentTo !== uid ? "⚠️ " : ""}${r.name}`.slice(0, 60), `h:ok:${req.id}:${r.hemis}`).row());
+    kb.text("❌ Rad etish", `h:no:${req.id}`);
+    const msg =
+      `🆔 <b>HEMIS ID so'rovi</b>\n\n👤 ${esc(req.userName)}\n✍️ Yozgani: <b>${esc(q)}</b>\n\n` +
+      (found.length ? "Kim ekanini tanlang (⚠️ — ID avval boshqa akkauntga yuborilgan):" : "Ro'yxatdan topilmadi.");
+    for (const id of allAdminIds()) await bot.api.sendMessage(id, msg, { ...html, reply_markup: kb }).catch(() => {});
+    return;
+  }
   const f = flow.get(uid);
   if (!f || !isAdmin(uid)) return;
   const text = ctx.message.text.trim();
