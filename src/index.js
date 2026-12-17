@@ -21,7 +21,7 @@ const DB_DIR = path.resolve("data");
 const DB_FILE = path.join(DB_DIR, "db.json");
 fs.mkdirSync(DB_DIR, { recursive: true });
 
-const emptyDb = () => ({ seq: 0, users: {}, admins: [], groups: [], lessons: [], exams: [], sessions: {}, sent: {} });
+const emptyDb = () => ({ seq: 0, users: {}, admins: [], groups: [], lessons: [], exams: [], sessions: {}, holidays: [], sent: {} });
 let db = emptyDb();
 if (fs.existsSync(DB_FILE)) {
   try {
@@ -93,6 +93,15 @@ const groupName = (id) => db.groups.find((g) => g.id === id)?.name ?? "—";
 const isAdmin = (id) => ENV_ADMINS.includes(id) || db.admins.includes(id);
 const groupUsers = (gid) => Object.values(db.users).filter((u) => u.group === gid && !u.blocked);
 
+// Dam olish (tatil) kunlari — barcha guruhlar uchun umumiy
+const holidayOn = (date) => db.holidays.find((h) => h.from <= date && date <= h.to);
+const holLine = (h) => `• <b>${showDate(h.from)}${h.to !== h.from ? " — " + showDate(h.to) : ""}</b> ${esc(h.name)}`;
+function holidaysText() {
+  const today = ymd(tNow());
+  const list = db.holidays.filter((h) => h.to >= today).sort((a, b) => a.from.localeCompare(b.from));
+  return list.length ? "🏖 <b>Dam olish kunlari</b>\n\n" + list.map(holLine).join("\n") : "🏖 Rejalashtirilgan dam olish kunlari yo'q.";
+}
+
 // ───────────────────────── Matn tuzuvchilar ─────────────────────────
 const lessonLine = (l, i) =>
   `${i != null ? i + ". " : ""}<b>${esc(l.label)}</b> — ${esc(l.subject)}` +
@@ -106,6 +115,8 @@ function dayText(gid, date) {
   const d = dow(date);
   const list = lessonsOf(gid, d);
   const head = `📅 <b>${DAYS[d]}, ${showDate(ymd(date))}</b>\n\n`;
+  const hol = holidayOn(ymd(date));
+  if (hol) return head + `🏖 Dam olish kuni: <b>${esc(hol.name)}</b>`;
   if (!list.length) return head + "Dars yo'q 🎉";
   return head + list.map((l, i) => lessonLine(l, i + 1)).join("\n");
 }
@@ -155,12 +166,25 @@ function sessionText(gid) {
 
 // ───────────────────────── Bot ─────────────────────────
 const bot = new Bot(TOKEN);
+const html = { parse_mode: "HTML" };
+const flow = new Map(); // adminning joriy bosqichi: id -> { type, step, data }
 
-const studentMenu = new Keyboard()
-  .text("📅 Bugun").text("📆 Ertaga").text("🗓 Hafta").row()
-  .text("📝 Imtihonlar").text("🎓 Sessiya").text("⚙️ Sozlamalar")
-  .resized();
+const MENU_LABELS = ["📅 Bugun", "📆 Ertaga", "🗓 Hafta", "📝 Imtihon va sessiya", "⚙️ Sozlamalar", "🔧 Admin"];
+function menuFor(id) {
+  const kb = new Keyboard()
+    .text("📅 Bugun").text("📆 Ertaga").text("🗓 Hafta").row()
+    .text("📝 Imtihon va sessiya").text("⚙️ Sozlamalar");
+  if (isAdmin(id)) kb.row().text("🔧 Admin");
+  return kb.resized();
+}
+// Menyu tugmasi yoki buyruq bosilsa, davom etayotgan admin jarayoni bekor bo'ladi
+bot.use((ctx, next) => {
+  const t = ctx.message?.text;
+  if (t && ctx.from && (t.startsWith("/") || MENU_LABELS.includes(t))) flow.delete(ctx.from.id);
+  return next();
+});
 
+// ───────────────────────── Talaba ─────────────────────────
 function upsertUser(ctx) {
   const f = ctx.from;
   const u = db.users[f.id] ?? { id: f.id, group: null, remind: true, createdAt: Date.now() };
@@ -171,28 +195,29 @@ function upsertUser(ctx) {
   save();
   return u;
 }
-function groupPicker(prefix = "g") {
+function groupPicker() {
   const kb = new InlineKeyboard();
-  db.groups.forEach((g) => kb.text(g.name, `${prefix}:${g.id}`).row());
+  db.groups.forEach((g) => kb.text(g.name, `g:${g.id}`).row());
   return kb;
 }
 async function askGroup(ctx) {
-  if (!db.groups.length) {
-    return ctx.reply("Hozircha guruhlar yo'q. Admin guruh qo'shgandan so'ng qayta /start bosing.");
-  }
+  if (!db.groups.length) return ctx.reply("Hozircha guruhlar yo'q. Admin guruh qo'shgach, /start ni qayta bosing.");
   return ctx.reply("Guruhingizni tanlang:", { reply_markup: groupPicker() });
+}
+async function withGroup(ctx, fn) {
+  const u = db.users[ctx.from.id] ?? upsertUser(ctx);
+  if (!u.group) return askGroup(ctx);
+  return fn(u);
 }
 
 bot.command("start", async (ctx) => {
   const u = upsertUser(ctx);
-  await ctx.reply(
-    `Assalomu alaykum, <b>${esc(ctx.from.first_name)}</b>!\nMen dars jadvali, imtihon va sessiya eslatmalari botiman.` +
-      (isAdmin(ctx.from.id) ? "\n\n🔧 Siz adminsiz: /admin" : ""),
-    { parse_mode: "HTML", reply_markup: studentMenu }
-  );
+  await ctx.reply(`Assalomu alaykum, <b>${esc(ctx.from.first_name)}</b>! 👋\nJadvalni pastdagi tugmalar orqali ko'ring.`, {
+    ...html,
+    reply_markup: menuFor(ctx.from.id),
+  });
   if (!u.group) await askGroup(ctx);
 });
-
 bot.callbackQuery(/^g:(\d+)$/, async (ctx) => {
   const u = upsertUser(ctx);
   const g = db.groups.find((x) => x.id === Number(ctx.match[1]));
@@ -200,36 +225,49 @@ bot.callbackQuery(/^g:(\d+)$/, async (ctx) => {
   u.group = g.id;
   save();
   await ctx.answerCallbackQuery({ text: "Saqlandi ✅" });
-  await ctx.editMessageText(`✅ Guruh: <b>${esc(g.name)}</b>`, { parse_mode: "HTML" });
+  await ctx.editMessageText(`✅ Guruh: <b>${esc(g.name)}</b>`, html);
 });
 
-// Foydalanuvchi guruhini talab qiluvchi middleware
-async function withGroup(ctx, fn) {
-  const u = db.users[ctx.from.id] ?? upsertUser(ctx);
-  if (!u.group) return askGroup(ctx);
-  return fn(u);
+// Kunlik ko'rinish: ⬅️ ➡️ tugmalari bilan kunlarni almashtirish
+function dayView(gid, offset) {
+  return {
+    text: dayText(gid, addDays(tNow(), offset)),
+    kb: new InlineKeyboard().text("⬅️ Oldingi kun", `d:${offset - 1}`).text("Keyingi kun ➡️", `d:${offset + 1}`),
+  };
 }
-const html = { parse_mode: "HTML" };
+const sendDay = (offset) => (ctx) =>
+  withGroup(ctx, (u) => {
+    const v = dayView(u.group, offset);
+    return ctx.reply(v.text, { ...html, reply_markup: v.kb });
+  });
+bot.hears("📅 Bugun", sendDay(0));
+bot.hears("📆 Ertaga", sendDay(1));
+bot.command("bugun", sendDay(0));
+bot.command("ertaga", sendDay(1));
+bot.callbackQuery(/^d:(-?\d+)$/, async (ctx) => {
+  const u = db.users[ctx.from.id];
+  await ctx.answerCallbackQuery();
+  if (!u?.group) return;
+  const v = dayView(u.group, Math.max(-60, Math.min(60, Number(ctx.match[1]))));
+  await ctx.editMessageText(v.text, { ...html, reply_markup: v.kb }).catch(() => {});
+});
 
-bot.hears("📅 Bugun", (ctx) => withGroup(ctx, (u) => ctx.reply(dayText(u.group, tNow()), html)));
-bot.hears("📆 Ertaga", (ctx) => withGroup(ctx, (u) => ctx.reply(dayText(u.group, addDays(tNow(), 1)), html)));
-bot.hears("🗓 Hafta", (ctx) => withGroup(ctx, (u) => ctx.reply(weekText(u.group), html)));
-bot.hears("📝 Imtihonlar", (ctx) => withGroup(ctx, (u) => ctx.reply(examsText(u.group), html)));
-bot.hears("🎓 Sessiya", (ctx) => withGroup(ctx, (u) => ctx.reply(sessionText(u.group), html)));
-bot.command("bugun", (ctx) => withGroup(ctx, (u) => ctx.reply(dayText(u.group, tNow()), html)));
-bot.command("ertaga", (ctx) => withGroup(ctx, (u) => ctx.reply(dayText(u.group, addDays(tNow(), 1)), html)));
-bot.command("hafta", (ctx) => withGroup(ctx, (u) => ctx.reply(weekText(u.group), html)));
-bot.command("imtihon", (ctx) => withGroup(ctx, (u) => ctx.reply(examsText(u.group), html)));
-bot.command("sessiya", (ctx) => withGroup(ctx, (u) => ctx.reply(sessionText(u.group), html)));
+const sendWeek = (ctx) => withGroup(ctx, (u) => ctx.reply(weekText(u.group), html));
+bot.hears("🗓 Hafta", sendWeek);
+bot.command("hafta", sendWeek);
+
+const sendExams = (ctx) => withGroup(ctx, (u) => ctx.reply(sessionText(u.group) + "\n\n" + examsText(u.group) + "\n\n" + holidaysText(), html));
+bot.hears("📝 Imtihon va sessiya", sendExams);
+bot.command("imtihon", sendExams);
+bot.command("sessiya", sendExams);
 
 function settingsView(u) {
-  const kb = new InlineKeyboard()
-    .text(u.remind ? "🔔 Eslatmalar: YOQILGAN" : "🔕 Eslatmalar: O'CHIRILGAN", "s:toggle")
-    .row()
-    .text("🔁 Guruhni o'zgartirish", "s:group");
   return {
     text: `⚙️ <b>Sozlamalar</b>\nGuruh: <b>${esc(groupName(u.group))}</b>`,
-    kb,
+    kb: new InlineKeyboard()
+      .text(u.remind ? "🔔 Eslatmalar: YOQILGAN" : "🔕 Eslatmalar: O'CHIRILGAN", "s:toggle")
+      .row()
+      .text("🔁 Guruhni o'zgartirish", "s:group"),
   };
 }
 bot.hears("⚙️ Sozlamalar", (ctx) =>
@@ -251,162 +289,307 @@ bot.callbackQuery("s:group", async (ctx) => {
   await askGroup(ctx);
 });
 
-// ───────────────────────── Admin ─────────────────────────
+// ───────────────────────── Admin (tugmalar va qadamma-qadam so'rovlar) ─────────────────────────
 const adminOnly = async (ctx, next) => {
-  if (!isAdmin(ctx.from?.id)) return ctx.reply("⛔ Bu buyruq faqat adminlar uchun.");
+  if (!isAdmin(ctx.from?.id)) return ctx.reply("⛔ Bu bo'lim faqat adminlar uchun.");
   return next();
 };
-const adminCmd = (name, handler) => bot.command(name, adminOnly, handler);
-const args = (ctx) => String(ctx.match || "").split("|").map((s) => s.trim());
-const ok = (ctx, text) => ctx.reply(text, html);
+const adminMenuKb = () =>
+  new InlineKeyboard()
+    .text("📚 Dars qo'shish", "a:lesson").text("📝 Imtihon qo'shish", "a:exam").row()
+    .text("🎓 Sessiya sanasi", "a:session").text("🏖 Dam olish kuni", "a:holiday").row()
+    .text("📢 E'lon yuborish", "a:bc").text("🗑 O'chirish", "a:del").row()
+    .text("➕ Guruh qo'shish", "a:group").text("👤 Admin qo'shish", "a:admin").row()
+    .text("📊 Statistika", "a:stats");
+const openAdmin = (ctx) => ctx.reply("🔧 <b>Admin paneli</b>\nNimani qilamiz?", { ...html, reply_markup: adminMenuKb() });
+bot.command("admin", adminOnly, openAdmin);
+bot.hears("🔧 Admin", adminOnly, openAdmin);
 
-adminCmd("admin", (ctx) =>
-  ok(
-    ctx,
-    `🔧 <b>Admin buyruqlari</b>
-
-/addgroup Nomi
-/groups — guruhlar ro'yxati
-
-/addlesson Guruh | Kun | 09:00-10:20 | Fan | Xona | O'qituvchi
-  <i>Kun: 1-7 yoki dush, sesh, chor, pay, jum, shan</i>
-/lessons Guruh — darslar (ID bilan)
-/dellesson ID
-
-/addexam Guruh | 15.01.2027 | 10:00 | Fan | Xona | Turi
-  <i>Xona va Turi (imtihon/yakuniy...) ixtiyoriy</i>
-/exams Guruh
-/delexam ID
-
-/session Guruh | 12.01.2027 | 31.01.2027
-/broadcast Guruh | Matn   (Guruh o'rniga * — hammaga)
-/stats
-/addadmin Telegram_ID
-/deladmin Telegram_ID`
-  )
-);
-
-adminCmd("addgroup", (ctx) => {
-  const name = String(ctx.match || "").trim();
-  if (!name) return ok(ctx, "Foydalanish: /addgroup Marketing 26-03");
-  if (findGroup(name)) return ok(ctx, "Bu guruh allaqachon bor.");
-  db.groups.push({ id: nextId(), name });
-  save();
-  return ok(ctx, `✅ Guruh qo'shildi: <b>${esc(name)}</b>`);
-});
-adminCmd("groups", (ctx) =>
-  ok(ctx, db.groups.length
-    ? "<b>Guruhlar:</b>\n" + db.groups.map((g) => `• ${esc(g.name)} (${groupUsers(g.id).length} ta talaba)`).join("\n")
-    : "Guruhlar yo'q.")
-);
-
-adminCmd("addlesson", (ctx) => {
-  const [gn, dayS, timeS, subject, room, teacher] = args(ctx);
-  const usage = "Foydalanish: /addlesson Guruh | Kun | 09:00-10:20 | Fan | Xona | O'qituvchi";
-  const g = findGroup(gn || "");
-  const day = parseDay(dayS || "");
-  const t = parseTime(timeS || "");
-  if (!g) return ok(ctx, "❌ Guruh topilmadi (/groups).\n" + usage);
-  if (!day) return ok(ctx, "❌ Kun noto'g'ri.\n" + usage);
-  if (!t) return ok(ctx, "❌ Vaqt noto'g'ri (masalan 09:00-10:20).\n" + usage);
-  if (!subject) return ok(ctx, "❌ Fan nomi yo'q.\n" + usage);
-  const l = { id: nextId(), group: g.id, day, label: t.label, start: t.start, min: t.min, subject, room: room || "", teacher: teacher || "" };
-  db.lessons.push(l);
-  save();
-  return ok(ctx, `✅ Dars qo'shildi (ID ${l.id}): ${DAYS[day]} ${esc(l.label)} — ${esc(subject)}`);
-});
-adminCmd("lessons", (ctx) => {
-  const g = findGroup(String(ctx.match || ""));
-  if (!g) return ok(ctx, "Foydalanish: /lessons Guruh");
-  const list = db.lessons.filter((l) => l.group === g.id).sort((a, b) => a.day - b.day || a.min - b.min);
-  return ok(ctx, list.length
-    ? `<b>${esc(g.name)}</b>\n` + list.map((l) => `#${l.id} ${DAYS[l.day]} ${esc(l.label)} — ${esc(l.subject)}`).join("\n")
-    : "Darslar yo'q.");
-});
-adminCmd("dellesson", (ctx) => {
-  const id = Number(ctx.match);
-  const n = db.lessons.length;
-  db.lessons = db.lessons.filter((l) => l.id !== id);
-  save();
-  return ok(ctx, n !== db.lessons.length ? "🗑 O'chirildi." : "ID topilmadi.");
-});
-
-adminCmd("addexam", (ctx) => {
-  const [gn, dateS, timeS, subject, room, kind] = args(ctx);
-  const usage = "Foydalanish: /addexam Guruh | 15.01.2027 | 10:00 | Fan | Xona | Turi";
-  const g = findGroup(gn || "");
-  const date = parseDate(dateS || "");
-  const t = parseTime(timeS || "");
-  if (!g) return ok(ctx, "❌ Guruh topilmadi (/groups).\n" + usage);
-  if (!date) return ok(ctx, "❌ Sana noto'g'ri.\n" + usage);
-  if (!t) return ok(ctx, "❌ Vaqt noto'g'ri.\n" + usage);
-  if (!subject) return ok(ctx, "❌ Fan nomi yo'q.\n" + usage);
-  const e = { id: nextId(), group: g.id, date, time: t.start, subject, room: room || "", kind: kind || "" };
-  db.exams.push(e);
-  save();
-  return ok(ctx, `✅ Imtihon qo'shildi (ID ${e.id}): ${showDate(date)} ${t.start} — ${esc(subject)}`);
-});
-adminCmd("exams", (ctx) => {
-  const g = findGroup(String(ctx.match || ""));
-  if (!g) return ok(ctx, "Foydalanish: /exams Guruh");
-  const list = db.exams.filter((e) => e.group === g.id).sort((a, b) => a.date.localeCompare(b.date));
-  return ok(ctx, list.length
-    ? `<b>${esc(g.name)}</b>\n` + list.map((e) => `#${e.id} ${showDate(e.date)} ${e.time} — ${esc(e.subject)}`).join("\n")
-    : "Imtihonlar yo'q.");
-});
-adminCmd("delexam", (ctx) => {
-  const id = Number(ctx.match);
-  const n = db.exams.length;
-  db.exams = db.exams.filter((e) => e.id !== id);
-  save();
-  return ok(ctx, n !== db.exams.length ? "🗑 O'chirildi." : "ID topilmadi.");
-});
-
-adminCmd("session", (ctx) => {
-  const [gn, a, b] = args(ctx);
-  const g = findGroup(gn || "");
-  const from = parseDate(a || "");
-  const to = parseDate(b || "");
-  if (!g || !from || !to || to < from) return ok(ctx, "Foydalanish: /session Guruh | 12.01.2027 | 31.01.2027");
-  db.sessions[g.id] = { from, to };
-  save();
-  return ok(ctx, `✅ Sessiya: ${showDate(from)} — ${showDate(to)} (${esc(g.name)})`);
-});
-
-adminCmd("broadcast", async (ctx) => {
-  const raw = String(ctx.match || "");
-  const i = raw.indexOf("|");
-  if (i < 0) return ok(ctx, "Foydalanish: /broadcast Guruh | Matn  (hammaga: * | Matn)");
-  const gn = raw.slice(0, i).trim();
-  const text = raw.slice(i + 1).trim();
-  if (!text) return ok(ctx, "Matn bo'sh.");
-  let users;
-  if (gn === "*") users = Object.values(db.users).filter((u) => !u.blocked);
-  else {
-    const g = findGroup(gn);
-    if (!g) return ok(ctx, "❌ Guruh topilmadi.");
-    users = groupUsers(g.id);
+const cancelKb = () => new InlineKeyboard().text("❌ Bekor qilish", "a:cancel");
+const withCancel = { ...html, reply_markup: cancelKb() };
+function groupButtons(prefix, withAll = false) {
+  const kb = new InlineKeyboard();
+  if (withAll) kb.text("👥 Hammaga", `a:${prefix}:all`).row();
+  db.groups.forEach((g) => kb.text(g.name, `a:${prefix}:${g.id}`).row());
+  return kb.text("❌ Bekor qilish", "a:cancel");
+}
+function dayButtons() {
+  const kb = new InlineKeyboard();
+  for (let d = 1; d <= 6; d++) {
+    kb.text(DAYS[d], `a:ld:${d}`);
+    if (d % 2 === 0) kb.row();
   }
-  let sent = 0;
-  for (const u of users) if (await safeSend(u.id, `📢 <b>E'lon</b>\n\n${esc(text)}`)) sent++;
-  return ok(ctx, `✅ Yuborildi: ${sent}/${users.length}`);
-});
-adminCmd("stats", (ctx) => {
+  return kb.text("❌ Bekor qilish", "a:cancel");
+}
+async function showDelList(ctx, kind, gid) {
+  const kb = new InlineKeyboard();
+  let n = 0;
+  if (kind === "l") {
+    const list = db.lessons.filter((l) => l.group === gid).sort((a, b) => a.day - b.day || a.min - b.min);
+    n = list.length;
+    list.forEach((l) => kb.text(`🗑 ${DAYS[l.day].slice(0, 3)} ${l.start} ${l.subject}`.slice(0, 60), `a:dli:${l.id}`).row());
+  } else {
+    const list = db.exams.filter((e) => e.group === gid).sort((a, b) => a.date.localeCompare(b.date));
+    n = list.length;
+    list.forEach((e) => kb.text(`🗑 ${showDate(e.date)} ${e.subject}`.slice(0, 60), `a:dei:${e.id}`).row());
+  }
+  kb.text("⬅️ Orqaga", "a:del").text("🔧 Menyu", "a:menu");
+  await ctx.editMessageText(n ? "O'chirish uchun bosing:" : "Bu guruhda hech narsa yo'q.", { reply_markup: kb }).catch(() => {});
+}
+function statsText() {
   const users = Object.values(db.users);
-  return ok(ctx, `📊 Foydalanuvchilar: ${users.length}\nGuruhlar: ${db.groups.length}\nDarslar: ${db.lessons.length}\nImtihonlar: ${db.exams.length}`);
+  const active = users.filter((u) => !u.blocked);
+  const week = users.filter((u) => Date.now() - u.createdAt < 7 * 86400e3).length;
+  const byGroup = db.groups.map((g) => `• ${esc(g.name)}: ${groupUsers(g.id).length}`).join("\n") || "—";
+  return (
+    `📊 <b>Statistika</b>\n\n` +
+    `👥 Jami foydalanuvchi: ${users.length}\n✅ Faol: ${active.length}\n🚫 Botni bloklagan: ${users.length - active.length}\n` +
+    `🔔 Eslatma yoqilgan: ${active.filter((u) => u.remind).length}\n🆕 Oxirgi 7 kunda qo'shilgan: ${week}\n` +
+    `❓ Guruhsiz: ${active.filter((u) => !u.group).length}\n\n<b>Guruhlar bo'yicha:</b>\n${byGroup}\n\n` +
+    `📚 Darslar: ${db.lessons.length}\n📝 Imtihonlar: ${db.exams.length}\n🏖 Dam olish kunlari: ${db.holidays.length}`
+  );
+}
+async function showHolDel(ctx) {
+  const kb = new InlineKeyboard();
+  const list = [...db.holidays].sort((a, b) => a.from.localeCompare(b.from));
+  list.forEach((h) => kb.text(`🗑 ${showDate(h.from)} ${h.name}`.slice(0, 60), `a:dhi:${h.id}`).row());
+  kb.text("⬅️ Orqaga", "a:del").text("🔧 Menyu", "a:menu");
+  await ctx.editMessageText(list.length ? "O'chirish uchun bosing:" : "Dam olish kunlari yo'q.", { reply_markup: kb }).catch(() => {});
+}
+
+bot.callbackQuery(/^a:(.+)$/, async (ctx) => {
+  const uid = ctx.from.id;
+  if (!isAdmin(uid)) return ctx.answerCallbackQuery({ text: "⛔ Ruxsat yo'q" });
+  await ctx.answerCallbackQuery();
+  const [act, a, b] = ctx.match[1].split(":");
+  const ask = (text, kb = cancelKb()) => ctx.editMessageText(text, { ...html, reply_markup: kb }).catch(() => {});
+  const start = (type, step, data = {}) => flow.set(uid, { type, step, data });
+
+  switch (act) {
+    case "menu":
+      flow.delete(uid);
+      return ask("🔧 <b>Admin paneli</b>\nNimani qilamiz?", adminMenuKb());
+    case "cancel":
+      flow.delete(uid);
+      return ask("Bekor qilindi.", adminMenuKb());
+
+    case "lesson": case "exam": case "session": case "bc": case "del": {
+      if (!db.groups.length) return ask("Avval guruh qo'shing: ➕ Guruh qo'shish", adminMenuKb());
+      if (act === "lesson") return ask("Qaysi guruh uchun dars?", groupButtons("lg"));
+      if (act === "exam") return ask("Qaysi guruh uchun imtihon?", groupButtons("eg"));
+      if (act === "session") return ask("Qaysi guruh uchun sessiya?", groupButtons("sg"));
+      if (act === "bc") return ask("E'lon kimga yuboriladi?", groupButtons("bg", true));
+      return ask(
+        "Nimani o'chiramiz?",
+        new InlineKeyboard().text("📚 Darslar", "a:dk:l").text("📝 Imtihonlar", "a:dk:e").row().text("🏖 Dam olish kunlari", "a:dk:h").row().text("❌ Bekor qilish", "a:cancel")
+      );
+    }
+
+    // Dars
+    case "lg":
+      start("lesson", "day", { group: Number(a) });
+      return ask("Qaysi kun?", dayButtons());
+    case "ld": {
+      const f = flow.get(uid);
+      if (!f) return;
+      f.data.day = Number(a);
+      f.step = "time";
+      return ask(`${DAYS[f.data.day]}. Dars vaqtini yozing.\nMasalan: <code>09:00-10:20</code>`);
+    }
+    case "lmore":
+      start("lesson", "time", { group: Number(a), day: Number(b) });
+      return ask(`${DAYS[Number(b)]}. Yana bir dars vaqtini yozing.\nMasalan: <code>10:30-11:50</code>`);
+
+    // Imtihon
+    case "eg":
+      start("exam", "date", { group: Number(a) });
+      return ask("Imtihon sanasini yozing.\nMasalan: <code>15.01.2027</code>");
+
+    // Sessiya
+    case "sg":
+      start("session", "from", { group: Number(a) });
+      return ask("Sessiya boshlanish sanasini yozing.\nMasalan: <code>12.01.2027</code>");
+
+    // E'lon
+    case "bg":
+      start("bc", "text", { group: a });
+      return ask("E'lon matnini yozing:");
+
+    // O'chirish
+    case "dk":
+      if (a === "h") return showHolDel(ctx);
+      return ask("Qaysi guruh?", groupButtons(a === "l" ? "dl" : "de"));
+    case "dl": return showDelList(ctx, "l", Number(a));
+    case "de": return showDelList(ctx, "e", Number(a));
+    case "dli": {
+      const l = db.lessons.find((x) => x.id === Number(a));
+      if (l) {
+        db.lessons = db.lessons.filter((x) => x.id !== l.id);
+        save();
+        return showDelList(ctx, "l", l.group);
+      }
+      return;
+    }
+    case "dei": {
+      const e = db.exams.find((x) => x.id === Number(a));
+      if (e) {
+        db.exams = db.exams.filter((x) => x.id !== e.id);
+        save();
+        return showDelList(ctx, "e", e.group);
+      }
+      return;
+    }
+
+    case "dhi":
+      db.holidays = db.holidays.filter((x) => x.id !== Number(a));
+      save();
+      return showHolDel(ctx);
+
+    case "holiday":
+      start("holiday", "name");
+      return ask("Dam olish kuni nomini yozing.\nMasalan: <code>Navro'z</code>");
+
+    case "group":
+      start("group", "name");
+      return ask("Yangi guruh nomini yozing.\nMasalan: <code>Marketing 26-03</code>");
+    case "admin":
+      start("admin", "id");
+      return ask("Yangi adminning Telegram ID raqamini yozing.\n(ID ni u @userinfobot dan bilib oladi)");
+    case "stats":
+      return ask(
+        statsText(),
+        new InlineKeyboard().text("👥 Foydalanuvchilar ro'yxati", "a:ulist").row().text("🔧 Menyu", "a:menu")
+      );
+    case "ulist": {
+      const users = Object.values(db.users).sort((x, y) => y.createdAt - x.createdAt);
+      const lines = users
+        .slice(0, 40)
+        .map((u, i) => `${i + 1}. ${esc(u.name || "—")}${u.username ? " @" + esc(u.username) : ""} — ${esc(groupName(u.group))}${u.blocked ? " 🚫" : ""}`);
+      const more = users.length > 40 ? `\n\n… va yana ${users.length - 40} ta` : "";
+      return ask(
+        "👥 <b>Foydalanuvchilar</b> (yangilari birinchi)\n\n" + (lines.join("\n") || "Hozircha yo'q") + more,
+        new InlineKeyboard().text("⬅️ Orqaga", "a:stats").text("🔧 Menyu", "a:menu")
+      );
+    }
+  }
 });
-adminCmd("addadmin", (ctx) => {
-  const id = Number(ctx.match);
-  if (!id) return ok(ctx, "Foydalanish: /addadmin Telegram_ID");
-  if (!db.admins.includes(id)) db.admins.push(id);
-  save();
-  return ok(ctx, "✅ Admin qo'shildi.");
-});
-adminCmd("deladmin", (ctx) => {
-  const id = Number(ctx.match);
-  db.admins = db.admins.filter((x) => x !== id);
-  save();
-  return ok(ctx, "🗑 Admin ro'yxatdan olib tashlandi.");
+
+// Admin yozgan matnlar — joriy bosqichga qarab
+bot.on("message:text", async (ctx) => {
+  const uid = ctx.from.id;
+  const f = flow.get(uid);
+  if (!f || !isAdmin(uid)) return;
+  const text = ctx.message.text.trim();
+  const optional = (v) => (v === "-" ? "" : v);
+  const d = f.data;
+  const next = (step, prompt) => {
+    f.step = step;
+    return ctx.reply(prompt, withCancel);
+  };
+  const done = (msg, kb = adminMenuKb()) => {
+    flow.delete(uid);
+    return ctx.reply(msg, { ...html, reply_markup: kb });
+  };
+  const bad = (msg) => ctx.reply("❌ " + msg, withCancel);
+
+  switch (`${f.type}:${f.step}`) {
+    case "lesson:time": {
+      const t = parseTime(text);
+      if (!t) return bad("Vaqt noto'g'ri. Masalan: <code>09:00-10:20</code>");
+      Object.assign(d, { label: t.label, start: t.start, min: t.min });
+      return next("subject", "Fan nomini yozing:");
+    }
+    case "lesson:subject":
+      d.subject = text;
+      return next("room", "Xona raqami? (yo'q bo'lsa <code>-</code> yozing)");
+    case "lesson:room":
+      d.room = optional(text);
+      return next("teacher", "O'qituvchi ismi? (yo'q bo'lsa <code>-</code> yozing)");
+    case "lesson:teacher": {
+      d.teacher = optional(text);
+      const l = { id: nextId(), group: d.group, day: d.day, label: d.label, start: d.start, min: d.min, subject: d.subject, room: d.room, teacher: d.teacher };
+      db.lessons.push(l);
+      save();
+      return done(
+        `✅ Dars qo'shildi:\n${DAYS[l.day]} <b>${esc(l.label)}</b> — ${esc(l.subject)}`,
+        new InlineKeyboard().text(`➕ ${DAYS[l.day]}ga yana dars`, `a:lmore:${l.group}:${l.day}`).row().text("🔧 Menyu", "a:menu")
+      );
+    }
+
+    case "exam:date": {
+      const date = parseDate(text);
+      if (!date) return bad("Sana noto'g'ri. Masalan: <code>15.01.2027</code>");
+      d.date = date;
+      return next("time", "Imtihon vaqti? Masalan: <code>10:00</code>");
+    }
+    case "exam:time": {
+      const t = parseTime(text);
+      if (!t) return bad("Vaqt noto'g'ri. Masalan: <code>10:00</code>");
+      d.time = t.start;
+      return next("subject", "Fan nomini yozing:");
+    }
+    case "exam:subject":
+      d.subject = text;
+      return next("room", "Xona raqami? (yo'q bo'lsa <code>-</code> yozing)");
+    case "exam:room": {
+      const e = { id: nextId(), group: d.group, date: d.date, time: d.time, subject: d.subject, room: optional(text), kind: "" };
+      db.exams.push(e);
+      save();
+      return done(`✅ Imtihon qo'shildi:\n${showDate(e.date)} ${e.time} — ${esc(e.subject)}`);
+    }
+
+    case "session:from": {
+      const date = parseDate(text);
+      if (!date) return bad("Sana noto'g'ri. Masalan: <code>12.01.2027</code>");
+      d.from = date;
+      return next("to", "Sessiya tugash sanasini yozing.\nMasalan: <code>31.01.2027</code>");
+    }
+    case "session:to": {
+      const date = parseDate(text);
+      if (!date || date < d.from) return bad("Sana noto'g'ri yoki boshlanishdan oldin.");
+      db.sessions[d.group] = { from: d.from, to: date };
+      save();
+      return done(`✅ Sessiya: ${showDate(d.from)} — ${showDate(date)} (${esc(groupName(d.group))})`);
+    }
+
+    case "bc:text": {
+      const users = d.group === "all" ? Object.values(db.users).filter((u) => !u.blocked) : groupUsers(Number(d.group));
+      let sent = 0;
+      for (const u of users) if (await safeSend(u.id, `📢 <b>E'lon</b>\n\n${esc(text)}`)) sent++;
+      return done(`✅ Yuborildi: ${sent}/${users.length}`);
+    }
+
+    case "holiday:name":
+      d.name = text;
+      return next("from", "Boshlanish sanasi? Masalan: <code>21.03.2027</code>");
+    case "holiday:from": {
+      const date = parseDate(text);
+      if (!date) return bad("Sana noto'g'ri. Masalan: <code>21.03.2027</code>");
+      d.from = date;
+      return next("to", "Tugash sanasi? Bir kunlik bo'lsa <code>-</code> yozing.");
+    }
+    case "holiday:to": {
+      const to = text === "-" ? d.from : parseDate(text);
+      if (!to || to < d.from) return bad("Sana noto'g'ri yoki boshlanishdan oldin.");
+      db.holidays.push({ id: nextId(), from: d.from, to, name: d.name });
+      save();
+      return done(`✅ Dam olish kuni qo'shildi:\n${showDate(d.from)}${to !== d.from ? " — " + showDate(to) : ""} ${esc(d.name)}`);
+    }
+
+    case "group:name":
+      if (findGroup(text)) return bad("Bu guruh allaqachon bor. Boshqa nom yozing.");
+      db.groups.push({ id: nextId(), name: text });
+      save();
+      return done(`✅ Guruh qo'shildi: <b>${esc(text)}</b>`);
+
+    case "admin:id": {
+      const id = Number(text);
+      if (!id) return bad("ID faqat raqamlardan iborat bo'lishi kerak.");
+      if (!db.admins.includes(id)) db.admins.push(id);
+      save();
+      return done("✅ Admin qo'shildi.");
+    }
+  }
 });
 
 // ───────────────────────── Eslatmalar ─────────────────────────
@@ -442,7 +625,8 @@ async function tick() {
   const d = dow(now);
 
   // 1) Ertalabki jadval (07:00 dan keyin, 10:00 gacha)
-  if (nowMin >= 420 && nowMin < 600) {
+  const onHoliday = !!holidayOn(today);
+  if (nowMin >= 420 && nowMin < 600 && !onHoliday) {
     for (const g of db.groups) {
       const list = lessonsOf(g.id, d);
       if (!list.length) continue;
@@ -454,7 +638,7 @@ async function tick() {
 
   // 2) Dars boshlanishidan oldin
   for (const l of db.lessons) {
-    if (l.day !== d) continue;
+    if (l.day !== d || onHoliday) continue;
     const diff = l.min - nowMin;
     if (diff > 0 && diff <= LESSON_REMIND_MIN) {
       for (const u of groupUsers(l.group).filter((x) => x.remind)) {
@@ -474,6 +658,16 @@ async function tick() {
       for (const u of groupUsers(e.group).filter((x) => x.remind)) {
         if (once(`E:${e.id}:${u.id}:${left}`))
           await safeSend(u.id, `📝 <b>Imtihon eslatmasi — ${when}</b>\n\n${examLine(e)}`);
+      }
+    }
+
+    // 3b) Dam olish kuni: 1 kun oldin va birinchi kuni
+    for (const h of db.holidays) {
+      const left = daysBetween(today, h.from);
+      if (![1, 0].includes(left)) continue;
+      const msg = left === 0 ? "BUGUN" : "ERTAGA";
+      for (const u of Object.values(db.users).filter((x) => x.remind && !x.blocked)) {
+        if (once(`H:${h.id}:${u.id}:${left}`)) await safeSend(u.id, `🏖 <b>Dam olish kuni — ${msg}</b>\n\n${holLine(h)}`);
       }
     }
 
