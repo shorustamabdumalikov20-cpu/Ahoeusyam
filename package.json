@@ -1,0 +1,14 @@
+{
+  "name": "jadval-bot",
+  "version": "1.0.0",
+  "description": "Dars jadvali, imtihon va sessiya eslatmalari Telegram boti",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node --env-file=.env src/index.js"
+  },
+  "engines": { "node": ">=20.6" },
+  "dependencies": {
+    "grammy": "^1.30.0"
+  }
+}
