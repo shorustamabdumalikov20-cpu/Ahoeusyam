@@ -14,6 +14,9 @@ const ENV_ADMINS = (process.env.ADMIN_IDS || "")
   .map((s) => Number(s.trim()))
   .filter(Boolean);
 const LESSON_REMIND_MIN = Number(process.env.LESSON_REMIND_MIN || 30);
+const AI_KEY = process.env.ANTHROPIC_API_KEY || "";
+const AI_MODEL = process.env.AI_MODEL || "claude-haiku-5-5";
+const AI_DAILY_LIMIT = Number(process.env.AI_DAILY_LIMIT || 10); // bir talaba uchun kuniga savollar soni (adminlar cheksiz)
 const MENTION_BATCH = Number(process.env.MENTION_BATCH || 5); // bir xabarda nechta a'zo belgilanadi
 const TZ_OFFSET_H = 5; // Asia/Tashkent (UTC+5)
 const DAYS = ["", "Dushanba", "Seshanba", "Chorshanba", "Payshanba", "Juma", "Shanba", "Yakshanba"];
@@ -23,7 +26,7 @@ const DB_DIR = path.resolve("data");
 const DB_FILE = path.join(DB_DIR, "db.json");
 fs.mkdirSync(DB_DIR, { recursive: true });
 
-const emptyDb = () => ({ seq: 0, users: {}, admins: [], groups: [], lessons: [], exams: [], sessions: {}, holidays: [], roster: [], requests: [], chats: [], changes: [], tasks: [], leaders: {}, weekRef: null, settings: { dailyReport: true }, emoji: {}, sent: {} });
+const emptyDb = () => ({ seq: 0, users: {}, admins: [], groups: [], lessons: [], exams: [], sessions: {}, holidays: [], roster: [], requests: [], chats: [], changes: [], tasks: [], leaders: {}, weekRef: null, settings: { dailyReport: true }, emoji: {}, ai: { usage: {} }, sent: {} });
 let db = emptyDb();
 if (fs.existsSync(DB_FILE)) {
   try {
@@ -296,6 +299,64 @@ function sessionText(gid) {
   );
 }
 
+// ───────────────────────── AI yordamchi (Claude API) ─────────────────────────
+const aiMode = new Map(); // id -> { history: [] }
+const plain = (h) => h.replace(/<[^>]+>/g, "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+const aiEnabled = () => db.settings.ai !== false && !!AI_KEY;
+
+function aiUsed(uid) {
+  const r = db.ai.usage[uid];
+  return r && r.date === ymd(tNow()) ? r.n : 0;
+}
+function aiAllowed(uid) {
+  return isAdmin(uid) || aiUsed(uid) < AI_DAILY_LIMIT;
+}
+function aiCount(uid) {
+  const today = ymd(tNow());
+  const r = db.ai.usage[uid];
+  db.ai.usage[uid] = r && r.date === today ? { date: today, n: r.n + 1 } : { date: today, n: 1 };
+  save();
+}
+/** Talabaning guruhi jadvali — AI shu asosida javob beradi (shaxsiy ma'lumotlarsiz) */
+function aiContext(gid) {
+  const now = tNow();
+  if (!gid) return "Talaba hali guruhini tanlamagan.";
+  return [
+    `Bugun: ${DAYS[dow(now)]}, ${showDate(ymd(now))}. Hozirgi hafta: ${weekName(weekKind(now))}.`,
+    `Guruh: ${groupName(gid)}`,
+    plain(dayText(gid, now)),
+    plain(weekText(gid)),
+    plain(examsText(gid)),
+    plain(sessionText(gid)),
+    plain(tasksText(gid)),
+    plain(holidaysText()),
+  ].join("\n\n");
+}
+async function askAI(uid, question) {
+  const st = aiMode.get(uid) ?? { history: [] };
+  const u = db.users[uid];
+  const system =
+    "Sen Toshkent kimyo-texnologiya instituti (TKTI) talabalariga yordam beruvchi do'stona yordamchisan. " +
+    "O'zbek tilida (lotin yozuvida) qisqa, aniq va tushunarli javob ber; foydalanuvchi boshqa tilda yozsa, shu tilda javob ber. " +
+    "Dars jadvali, imtihon, topshiriq va sessiya haqidagi savollarga faqat quyidagi ma'lumotlarga tayanib javob ber; " +
+    "ma'lumotda bo'lmasa, bilmasligingni ayt va uydirma. Boshqa mavzularda (o'qish, fanlar, yozish, tarjima) erkin yordam ber. " +
+    "Javobni oddiy matnda yoz (markdown belgilarsiz).\n\n=== Talabaning jadvali ===\n" + aiContext(u?.group);
+  const messages = [...st.history, { role: "user", content: question }];
+  const res = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-api-key": AI_KEY, "anthropic-version": "2023-06-01" },
+    body: JSON.stringify({ model: AI_MODEL, max_tokens: 700, system, messages }),
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!res.ok) throw new Error(`AI ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  const data = await res.json();
+  const text = (data.content || []).filter((b) => b.type === "text").map((b) => b.text).join("\n").trim();
+  if (!text) throw new Error("AI bo'sh javob berdi");
+  st.history = [...messages, { role: "assistant", content: text }].slice(-8); // oxirgi 4 ta savol-javob
+  aiMode.set(uid, st);
+  return text;
+}
+
 // ───────────────────────── Bot ─────────────────────────
 const bot = new Bot(TOKEN);
 
@@ -320,14 +381,14 @@ bot.api.config?.use(async (prev, method, payload, signal) => {
 const html = { parse_mode: "HTML" };
 const flow = new Map(); // adminning joriy bosqichi: id -> { type, step, data }
 
-const MENU_LABELS = ["📅 Bugun", "📆 Ertaga", "🗓 Hafta", "📝 Imtihon va sessiya", "📌 Topshiriqlar", "🆔 HEMIS ID", "🌐 Saytlar", "⚙️ Sozlamalar", "🔧 Admin"];
+const MENU_LABELS = ["📅 Bugun", "📆 Ertaga", "🗓 Hafta", "📝 Imtihon va sessiya", "📌 Topshiriqlar", "🆔 HEMIS ID", "🌐 Saytlar", "🤖 AI yordamchi", "⚙️ Sozlamalar", "🔧 Admin"];
 const sflow = new Map(); // talabaning joriy bosqichi (ism yozish)
 function menuFor(id) {
   const kb = new Keyboard()
     .text("📅 Bugun").text("📆 Ertaga").text("🗓 Hafta").row()
     .text("📝 Imtihon va sessiya").text("📌 Topshiriqlar").row()
     .text("🆔 HEMIS ID").text("🌐 Saytlar").row()
-    .text("⚙️ Sozlamalar");
+    .text("🤖 AI yordamchi").text("⚙️ Sozlamalar");
   if (isStaff(id)) kb.row().text("🔧 Admin");
   return kb.resized();
 }
@@ -337,6 +398,7 @@ bot.use((ctx, next) => {
   if (t && ctx.from && (t.startsWith("/") || MENU_LABELS.includes(t))) {
     flow.delete(ctx.from.id);
     sflow.delete(ctx.from.id);
+    aiMode.delete(ctx.from.id);
   }
   return next();
 });
@@ -461,6 +523,23 @@ const sendSites = (ctx) => {
   return ctx.reply("🌐 Kerakli saytni tanlang:", { reply_markup: kb });
 };
 bot.hears("🌐 Saytlar", sendSites);
+
+const aiStopKb = () => new InlineKeyboard().text("❌ AI'dan chiqish", "ai:stop");
+bot.hears("🤖 AI yordamchi", async (ctx) => {
+  if (ctx.chat.type !== "private") return;
+  if (!aiEnabled()) return ctx.reply("🤖 AI yordamchi hozircha o'chiq.");
+  const left = isAdmin(ctx.from.id) ? "cheksiz" : Math.max(0, AI_DAILY_LIMIT - aiUsed(ctx.from.id));
+  aiMode.set(ctx.from.id, { history: [] });
+  return ctx.reply(
+    `🤖 <b>AI yordamchi</b>\nSavolingizni yozing — dars jadvali, imtihon, topshiriq yoki o'qish bo'yicha.\nBugun qolgan savollar: <b>${left}</b>\n\n<i>AI xato qilishi mumkin, muhim ma'lumotni tekshirib oling. Chiqish uchun pastdagi tugmani yoki istalgan menyu tugmasini bosing.</i>`,
+    { ...html, reply_markup: aiStopKb() }
+  );
+});
+bot.callbackQuery("ai:stop", async (ctx) => {
+  aiMode.delete(ctx.from.id);
+  await ctx.answerCallbackQuery({ text: "Chiqildi" });
+  await ctx.editMessageText("🤖 AI yordamchidan chiqdingiz.").catch(() => {});
+});
 bot.command("sayt", sendSites);
 bot.command("topshiriq", sendTasks);
 bot.command("imtihon", sendExams);
@@ -733,7 +812,7 @@ function adminMenuKb(uid) {
     .text("👤 Admin qo'shish", "a:admin").text("👑 Sardorlar", "a:leaders").row()
     .text("💬 Guruh chatlari", "a:chats").text("📊 Statistika", "a:stats").row()
     .text("📆 1-hafta sanasi", "a:weekref").text(`📋 Hisobot: ${db.settings.dailyReport ? "ON" : "OFF"}`, "a:rep").row()
-    .text("✨ Premium emoji", "a:emoji");
+    .text("✨ Premium emoji", "a:emoji").text(`🤖 AI: ${aiEnabled() ? "ON" : AI_KEY ? "OFF" : "kalit yo'q"}`, "a:ai");
 }
 const panelTitle = (uid) =>
   isAdmin(uid) ? "🔧 <b>Admin paneli</b>\nNimani qilamiz?" : `👑 <b>Sardor paneli</b> — ${esc(groupName(db.leaders[uid]))}\nNimani qilamiz?`;
@@ -812,7 +891,7 @@ function nextOccurrences(l, n = 4) {
   return out;
 }
 
-const ADMIN_ONLY = new Set(["emoji", "emojiclr", "group", "admin", "leaders", "ldadd", "ldg", "ldel", "roster", "stats", "ulist", "chats", "cdel", "ctag", "holiday", "dhi", "weekref", "rep"]);
+const ADMIN_ONLY = new Set(["ai", "emoji", "emojiclr", "group", "admin", "leaders", "ldadd", "ldg", "ldel", "roster", "stats", "ulist", "chats", "cdel", "ctag", "holiday", "dhi", "weekref", "rep"]);
 const GROUP_ACTS = new Set(["lg", "eg", "sg", "bg", "dl", "de", "dt", "cg", "tg"]);
 
 bot.callbackQuery(/^a:(.+)$/, async (ctx) => {
@@ -1051,6 +1130,11 @@ bot.callbackQuery(/^a:(.+)$/, async (ctx) => {
         new InlineKeyboard().text("🗑 Hammasini tozalash", "a:emojiclr").row().text("🔧 Menyu", "a:menu")
       );
     }
+    case "ai":
+      if (!AI_KEY) return ask("🤖 AI kaliti kiritilmagan. Railway Variables'ga <code>ANTHROPIC_API_KEY</code> qo'shing.", menu());
+      db.settings.ai = db.settings.ai === false;
+      save();
+      return ask(`🤖 AI yordamchi: ${db.settings.ai === false ? "O'CHIRILDI" : "YOQILDI"}`, menu());
     case "emojiclr":
       db.emoji = {};
       save();
@@ -1175,6 +1259,24 @@ bot.on("message:document", async (ctx) => {
 // Admin yozgan matnlar — joriy bosqichga qarab
 bot.on("message:text", async (ctx) => {
   const uid = ctx.from.id;
+  if (aiMode.has(uid) && ctx.chat.type === "private") {
+    if (!aiEnabled()) {
+      aiMode.delete(uid);
+      return ctx.reply("🤖 AI yordamchi hozircha o'chiq.");
+    }
+    if (!aiAllowed(uid)) return ctx.reply(`Bugungi limit (${AI_DAILY_LIMIT} ta savol) tugadi. Ertaga yana urinib ko'ring.`);
+    const q = ctx.message.text.trim().slice(0, 1500);
+    await ctx.replyWithChatAction("typing").catch(() => {});
+    try {
+      const answer = await askAI(uid, q);
+      aiCount(uid);
+      for (let i = 0; i < answer.length; i += 4000) await ctx.reply(answer.slice(i, i + 4000), { reply_markup: aiStopKb() });
+    } catch (e) {
+      console.error("AI xatosi:", e.message);
+      await ctx.reply("😕 AI hozir javob bera olmadi. Birozdan keyin qayta urinib ko'ring.");
+    }
+    return;
+  }
   if (sflow.has(uid)) {
     sflow.delete(uid);
     const q = ctx.message.text.trim();
