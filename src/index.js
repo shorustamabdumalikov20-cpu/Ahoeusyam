@@ -320,13 +320,14 @@ bot.api.config?.use(async (prev, method, payload, signal) => {
 const html = { parse_mode: "HTML" };
 const flow = new Map(); // adminning joriy bosqichi: id -> { type, step, data }
 
-const MENU_LABELS = ["📅 Bugun", "📆 Ertaga", "🗓 Hafta", "📝 Imtihon va sessiya", "📌 Topshiriqlar", "🆔 HEMIS ID", "⚙️ Sozlamalar", "🔧 Admin"];
+const MENU_LABELS = ["📅 Bugun", "📆 Ertaga", "🗓 Hafta", "📝 Imtihon va sessiya", "📌 Topshiriqlar", "🆔 HEMIS ID", "🌐 Saytlar", "⚙️ Sozlamalar", "🔧 Admin"];
 const sflow = new Map(); // talabaning joriy bosqichi (ism yozish)
 function menuFor(id) {
   const kb = new Keyboard()
     .text("📅 Bugun").text("📆 Ertaga").text("🗓 Hafta").row()
     .text("📝 Imtihon va sessiya").text("📌 Topshiriqlar").row()
-    .text("🆔 HEMIS ID").text("⚙️ Sozlamalar");
+    .text("🆔 HEMIS ID").text("🌐 Saytlar").row()
+    .text("⚙️ Sozlamalar");
   if (isStaff(id)) kb.row().text("🔧 Admin");
   return kb.resized();
 }
@@ -444,6 +445,23 @@ const sendExams = (ctx) => withGroup(ctx, (u) => ctx.reply(sessionText(u.group) 
 bot.hears("📝 Imtihon va sessiya", sendExams);
 const sendTasks = (ctx) => withGroup(ctx, (u) => ctx.reply(tasksText(u.group), html));
 bot.hears("📌 Topshiriqlar", sendTasks);
+
+// Ruxsat etilgan saytlar — botda faqat shu ikkita sayt tugmasi bor
+const SITES = [
+  { name: "mt.tkti.uz", url: "https://mt.tkti.uz" },
+  { name: "my.hemis.uz", url: "https://my.hemis.uz" },
+];
+const sendSites = (ctx) => {
+  const priv = ctx.chat?.type === "private";
+  const kb = new InlineKeyboard();
+  for (const site of SITES) {
+    if (priv) kb.webApp(`🌐 ${site.name} (Telegram ichida)`, site.url).row(); // bot ichida ochiladi
+    kb.url(`↗️ ${site.name} (brauzerda)`, site.url).row();
+  }
+  return ctx.reply("🌐 Kerakli saytni tanlang:", { reply_markup: kb });
+};
+bot.hears("🌐 Saytlar", sendSites);
+bot.command("sayt", sendSites);
 bot.command("topshiriq", sendTasks);
 bot.command("imtihon", sendExams);
 bot.command("sessiya", sendExams);
