@@ -23,7 +23,7 @@ const DB_DIR = path.resolve("data");
 const DB_FILE = path.join(DB_DIR, "db.json");
 fs.mkdirSync(DB_DIR, { recursive: true });
 
-const emptyDb = () => ({ seq: 0, users: {}, admins: [], groups: [], lessons: [], exams: [], sessions: {}, holidays: [], roster: [], requests: [], chats: [], changes: [], tasks: [], leaders: {}, weekRef: null, settings: { dailyReport: true }, sent: {} });
+const emptyDb = () => ({ seq: 0, users: {}, admins: [], groups: [], lessons: [], exams: [], sessions: {}, holidays: [], roster: [], requests: [], chats: [], changes: [], tasks: [], leaders: {}, weekRef: null, settings: { dailyReport: true }, emoji: {}, sent: {} });
 let db = emptyDb();
 if (fs.existsSync(DB_FILE)) {
   try {
@@ -298,6 +298,25 @@ function sessionText(gid) {
 
 // ───────────────────────── Bot ─────────────────────────
 const bot = new Bot(TOKEN);
+
+// ───────────────────────── Premium emoji ─────────────────────────
+// db.emoji: { "📅": "<custom_emoji_id>" } — xabarlardagi oddiy emoji premium emojiga almashtiriladi.
+// Bot egasida (BotFather'da botni yaratgan akkaunt) Telegram Premium bo'lishi kerak.
+function applyEmoji(text) {
+  const keys = Object.keys(db.emoji || {}).sort((a, b) => b.length - a.length);
+  if (!keys.length) return text;
+  const re = new RegExp(keys.map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g");
+  return text.replace(re, (m) => `<tg-emoji emoji-id="${db.emoji[m]}">${m}</tg-emoji>`);
+}
+const EMOJI_METHODS = new Set(["sendMessage", "editMessageText"]);
+bot.api.config?.use(async (prev, method, payload, signal) => {
+  if (EMOJI_METHODS.has(method) && payload?.text && payload.parse_mode === "HTML" && Object.keys(db.emoji || {}).length) {
+    const res = await prev(method, { ...payload, text: applyEmoji(payload.text) }, signal);
+    if (res.ok) return res;
+    // premium emoji qabul qilinmasa (masalan, egasida Premium yo'q) — oddiy emoji bilan qayta yuboramiz
+  }
+  return prev(method, payload, signal);
+});
 const html = { parse_mode: "HTML" };
 const flow = new Map(); // adminning joriy bosqichi: id -> { type, step, data }
 
@@ -695,7 +714,8 @@ function adminMenuKb(uid) {
     .text("🗑 O'chirish", "a:del").text("➕ Guruh qo'shish", "a:group").row()
     .text("👤 Admin qo'shish", "a:admin").text("👑 Sardorlar", "a:leaders").row()
     .text("💬 Guruh chatlari", "a:chats").text("📊 Statistika", "a:stats").row()
-    .text("📆 1-hafta sanasi", "a:weekref").text(`📋 Hisobot: ${db.settings.dailyReport ? "ON" : "OFF"}`, "a:rep");
+    .text("📆 1-hafta sanasi", "a:weekref").text(`📋 Hisobot: ${db.settings.dailyReport ? "ON" : "OFF"}`, "a:rep").row()
+    .text("✨ Premium emoji", "a:emoji");
 }
 const panelTitle = (uid) =>
   isAdmin(uid) ? "🔧 <b>Admin paneli</b>\nNimani qilamiz?" : `👑 <b>Sardor paneli</b> — ${esc(groupName(db.leaders[uid]))}\nNimani qilamiz?`;
@@ -774,7 +794,7 @@ function nextOccurrences(l, n = 4) {
   return out;
 }
 
-const ADMIN_ONLY = new Set(["group", "admin", "leaders", "ldadd", "ldg", "ldel", "roster", "stats", "ulist", "chats", "cdel", "ctag", "holiday", "dhi", "weekref", "rep"]);
+const ADMIN_ONLY = new Set(["emoji", "emojiclr", "group", "admin", "leaders", "ldadd", "ldg", "ldel", "roster", "stats", "ulist", "chats", "cdel", "ctag", "holiday", "dhi", "weekref", "rep"]);
 const GROUP_ACTS = new Set(["lg", "eg", "sg", "bg", "dl", "de", "dt", "cg", "tg"]);
 
 bot.callbackQuery(/^a:(.+)$/, async (ctx) => {
@@ -1004,6 +1024,19 @@ bot.callbackQuery(/^a:(.+)$/, async (ctx) => {
       return ask(
         `1-hafta qaysi sanada boshlanadi? (semestrning birinchi haftasi, toq/juft hisoblash uchun)\nMasalan: <code>08.02.2027</code>\n\nHozir: ${db.weekRef ? showDate(db.weekRef) : "kiritilmagan (ISO hafta ishlatiladi)"}; bu hafta — ${weekName(weekKind(tNow()))}`
       );
+    case "emoji": {
+      start("emoji", "msg");
+      const list = Object.entries(db.emoji).map(([k, v]) => `${esc(k)} → <code>${esc(v)}</code>`).join("\n");
+      return ask(
+        "✨ <b>Premium emoji</b>\n\nOddiy emoji va yoniga almashtiriladigan premium emojini bitta xabarda yozing.\nMasalan: <code>📅 </code>(keyin premium emoji) <code>📝 </code>(premium emoji)\n\nBot shu emojilarni barcha xabarlarda avtomatik almashtiradi.\n\n" +
+          (list ? "<b>Hozirgi:</b>\n" + list : "Hozircha yo'q."),
+        new InlineKeyboard().text("🗑 Hammasini tozalash", "a:emojiclr").row().text("🔧 Menyu", "a:menu")
+      );
+    }
+    case "emojiclr":
+      db.emoji = {};
+      save();
+      return ask("🗑 Premium emojilar tozalandi.", menu());
     case "rep":
       db.settings.dailyReport = !db.settings.dailyReport;
       save();
@@ -1293,6 +1326,26 @@ bot.on("message:text", async (ctx) => {
       db.weekRef = date;
       save();
       return done(`✅ 1-hafta: ${showDate(date)}. Hozir ${weekNo(tNow())}-hafta (${weekName(weekKind(tNow()))}).`);
+    }
+
+    case "emoji:msg": {
+      const orig = ctx.message.text;
+      const ents = (ctx.message.entities || []).filter((e) => e.type === "custom_emoji").sort((x, y) => x.offset - y.offset);
+      if (!ents.length) return bad("Xabarda premium emoji topilmadi. Oddiy emoji va yoniga premium emojini yozing.");
+      let prev = 0;
+      const lines = [];
+      for (const e of ents) {
+        const target = orig.slice(prev, e.offset).replace(/\s+/g, "");
+        prev = e.offset + e.length;
+        if (!target) {
+          lines.push(`ID: <code>${esc(e.custom_emoji_id)}</code> (almashtiriladigan emoji yozilmagan)`);
+          continue;
+        }
+        db.emoji[target] = e.custom_emoji_id;
+        lines.push(`${esc(target)} → <code>${esc(e.custom_emoji_id)}</code>`);
+      }
+      save();
+      return done("✅ Saqlandi:\n" + lines.join("\n") + "\n\nEndi xabarlarda shu emojilar premium bo'lib chiqadi.");
     }
 
     case "group:name":
