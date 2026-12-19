@@ -1,7 +1,9 @@
-import { Bot, InlineKeyboard, Keyboard } from "grammy";
+import { Bot, InlineKeyboard, InputFile, Keyboard } from "grammy";
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
+import { startWeb } from "./web.js";
+import { renderCard } from "./card.js";
 
 // ───────────────────────── Sozlamalar ─────────────────────────
 const TOKEN = process.env.BOT_TOKEN;
@@ -26,7 +28,7 @@ const DB_DIR = path.resolve("data");
 const DB_FILE = path.join(DB_DIR, "db.json");
 fs.mkdirSync(DB_DIR, { recursive: true });
 
-const emptyDb = () => ({ seq: 0, users: {}, admins: [], groups: [], lessons: [], exams: [], sessions: {}, holidays: [], roster: [], requests: [], chats: [], changes: [], tasks: [], leaders: {}, weekRef: null, settings: { dailyReport: true }, emoji: {}, ai: { usage: {} }, sent: {} });
+const emptyDb = () => ({ seq: 0, users: {}, admins: [], groups: [], lessons: [], exams: [], sessions: {}, holidays: [], roster: [], requests: [], msgs: [], chats: [], changes: [], tasks: [], leaders: {}, weekRef: null, settings: { dailyReport: true }, emoji: {}, ai: { usage: {} }, sent: {} });
 let db = emptyDb();
 if (fs.existsSync(DB_FILE)) {
   try {
@@ -380,15 +382,19 @@ bot.api.config?.use(async (prev, method, payload, signal) => {
 });
 const html = { parse_mode: "HTML" };
 const flow = new Map(); // adminning joriy bosqichi: id -> { type, step, data }
+let web = null; // veb-panel (PORT bo'lsa ishga tushadi)
 
-const MENU_LABELS = ["📅 Bugun", "📆 Ertaga", "🗓 Hafta", "📝 Imtihon va sessiya", "📌 Topshiriqlar", "🆔 HEMIS ID", "🌐 Saytlar", "🤖 AI yordamchi", "⚙️ Sozlamalar", "🔧 Admin"];
+const MENU_LABELS = ["📅 Bugun", "📆 Ertaga", "🗓 Hafta", "📝 Imtihon va sessiya", "📌 Topshiriqlar", "🆔 HEMIS ID", "🌐 Saytlar", "🤖 AI yordamchi", "⚙️ Sozlamalar", "👤 Profil", "✉️ Adminga yozish", "🔧 Admin"];
 const sflow = new Map(); // talabaning joriy bosqichi (ism yozish)
+const mflow = new Map(); // talaba adminga xabar yozmoqda
+const rflow = new Map(); // admin xabarga javob yozmoqda: id -> msgId
 function menuFor(id) {
   const kb = new Keyboard()
     .text("📅 Bugun").text("📆 Ertaga").text("🗓 Hafta").row()
     .text("📝 Imtihon va sessiya").text("📌 Topshiriqlar").row()
     .text("🆔 HEMIS ID").text("🌐 Saytlar").row()
-    .text("🤖 AI yordamchi").text("⚙️ Sozlamalar");
+    .text("🤖 AI yordamchi").text("⚙️ Sozlamalar").row()
+    .text("👤 Profil").text("✉️ Adminga yozish");
   if (isStaff(id)) kb.row().text("🔧 Admin");
   return kb.resized();
 }
@@ -398,6 +404,8 @@ bot.use((ctx, next) => {
   if (t && ctx.from && (t.startsWith("/") || MENU_LABELS.includes(t))) {
     flow.delete(ctx.from.id);
     sflow.delete(ctx.from.id);
+    mflow.delete(ctx.from.id);
+    rflow.delete(ctx.from.id);
     aiMode.delete(ctx.from.id);
   }
   return next();
@@ -801,7 +809,8 @@ function adminMenuKb(uid) {
       .text("📚 Dars qo'shish", "a:lesson").text("✏️ Darsni o'zgartirish", "a:chg").row()
       .text("📝 Imtihon qo'shish", "a:exam").text("📌 Topshiriq qo'shish", "a:task").row()
       .text("🎓 Sessiya sanasi", "a:session").text("📢 E'lon yuborish", "a:bc").row()
-      .text("📥 Fayldan yuklash", "a:imp").text("🗑 O'chirish", "a:del");
+      .text("📥 Fayldan yuklash", "a:imp").text("🗑 O'chirish", "a:del").row()
+      .text("🖥 Veb-panel", "a:web");
   }
   return new InlineKeyboard()
     .text("📚 Dars qo'shish", "a:lesson").text("✏️ Darsni o'zgartirish", "a:chg").row()
@@ -812,6 +821,7 @@ function adminMenuKb(uid) {
     .text("👤 Admin qo'shish", "a:admin").text("👑 Sardorlar", "a:leaders").row()
     .text("💬 Guruh chatlari", "a:chats").text("📊 Statistika", "a:stats").row()
     .text("📆 1-hafta sanasi", "a:weekref").text(`📋 Hisobot: ${db.settings.dailyReport ? "ON" : "OFF"}`, "a:rep").row()
+    .text("🖥 Veb-panel", "a:web").text(`📨 Xabarlar (${db.msgs.filter((m) => m.status === "open").length})`, "m:list").row()
     .text("✨ Premium emoji", "a:emoji").text(`🤖 AI: ${aiEnabled() ? "ON" : AI_KEY ? "OFF" : "kalit yo'q"}`, "a:ai");
 }
 const panelTitle = (uid) =>
@@ -819,6 +829,23 @@ const panelTitle = (uid) =>
 const openAdmin = (ctx) => ctx.reply(panelTitle(ctx.from.id), { ...html, reply_markup: adminMenuKb(ctx.from.id) });
 bot.command("admin", staffOnly, openAdmin);
 bot.hears("🔧 Admin", staffOnly, openAdmin);
+
+/** Veb-panelga kirish: bir martalik kod va havola */
+function webLogin(uid) {
+  if (!web) return { text: "🖥 Veb-panel hozircha ishga tushirilmagan.", kb: undefined };
+  const code = web.issueCode(uid);
+  return {
+    text:
+      `🖥 <b>Veb-panel</b>\nKirish kodi: <code>${code}</code>\n5 daqiqa amal qiladi va bir marta ishlaydi.` +
+      (web.baseUrl ? "" : "\nSayt manzilini brauzerda oching va kodni kiriting."),
+    kb: web.baseUrl ? new InlineKeyboard().url("🖥 Panelni ochish", `${web.baseUrl}/?code=${code}`).row().text("🔧 Menyu", "a:menu") : undefined,
+  };
+}
+bot.command("kirish", async (ctx) => {
+  if (ctx.chat.type !== "private" || !isStaff(ctx.from?.id)) return;
+  const w = webLogin(ctx.from.id);
+  return ctx.reply(w.text, { ...html, reply_markup: w.kb });
+});
 
 const cancelKb = () => new InlineKeyboard().text("❌ Bekor qilish", "a:cancel");
 const withCancel = { ...html, reply_markup: cancelKb() };
@@ -911,6 +938,10 @@ bot.callbackQuery(/^a:(.+)$/, async (ctx) => {
   };
 
   switch (act) {
+    case "web": {
+      const w = webLogin(uid);
+      return ask(w.text, w.kb);
+    }
     case "menu":
       flow.delete(uid);
       return ask(panelTitle(uid), menu());
@@ -1256,9 +1287,191 @@ bot.on("message:document", async (ctx) => {
   }
 });
 
+
+// ───────────────────────── Profil kartochkasi ─────────────────────────
+async function profilePhoto(uid) {
+  try {
+    const r = await bot.api.getUserProfilePhotos(uid, { limit: 1 });
+    const sizes = r.photos?.[0];
+    if (!sizes?.length) return null;
+    const f = await bot.api.getFile(sizes[Math.min(1, sizes.length - 1)].file_id);
+    const res = await fetch(`https://api.telegram.org/file/bot${TOKEN}/${f.file_path}`);
+    if (!res.ok) return null;
+    return Buffer.from(await res.arrayBuffer());
+  } catch {
+    return null;
+  }
+}
+function profileData(uid, from) {
+  const u = db.users[uid] ?? {};
+  const admin = isAdmin(uid);
+  const leader = isLeader(uid);
+  const role = admin ? "Admin" : leader ? "Sardor" : "Talaba";
+  const gid = u.group ?? (leader ? db.leaders[uid] : null);
+  const name = u.name || [from?.first_name, from?.last_name].filter(Boolean).join(" ") || "Foydalanuvchi";
+  const lines = [];
+  if (gid) lines.push(`Guruh: ${groupName(gid)}`);
+  if (u.hemis) lines.push(`HEMIS ID: ${u.hemis}`);
+  const un = u.username ?? from?.username;
+  if (un) lines.push(`@${un}`);
+  let stats;
+  if (admin) {
+    stats = [
+      [Object.keys(db.users).length, "Foydalanuvchi"],
+      [db.groups.length, "Guruh"],
+      [db.msgs.filter((m) => m.status === "open").length, "Ochiq xabar"],
+      [db.requests.filter((r) => r.status === "pending").length, "Kutayotgan so'rov"],
+    ];
+  } else {
+    const now = tNow();
+    const today = gid
+      ? lessonsOf(gid, dow(now), now).filter((l) => !cancelledOn(l, ymd(now))).length
+      : 0;
+    const tasks = gid ? db.tasks.filter((t) => t.group === gid && t.due >= ymd(now)).length : 0;
+    const days = Math.max(1, Math.ceil((Date.now() - (u.createdAt || Date.now())) / 86400e3));
+    stats = [
+      [today, "Bugungi dars"],
+      [tasks, "Topshiriq"],
+      [db.msgs.filter((m) => m.userId === uid).length, "Adminga xabar"],
+      [days, "Botda (kun)"],
+    ];
+  }
+  const caption =
+    `👤 <b>${esc(name)}</b> — ${role}` +
+    (gid ? `\n👥 ${esc(groupName(gid))}` : "") +
+    (u.hemis ? `\n🆔 <code>${u.hemis}</code>` : "");
+  return { role, name, lines, stats, caption, color: admin ? "#ef4444" : leader ? "#f59e0b" : "#3b82f6" };
+}
+function profileKb(uid) {
+  const kb = new InlineKeyboard();
+  if (isAdmin(uid)) kb.text(`📨 Xabarlar (${db.msgs.filter((m) => m.status === "open").length})`, "m:list");
+  else kb.text("✉️ Adminga yozish", "m:new");
+  return kb.text("🔄 Yangilash", "p:re");
+}
+async function sendProfile(ctx) {
+  const uid = ctx.from.id;
+  if (!db.users[uid]) upsertUser(ctx);
+  const d = profileData(uid, ctx.from);
+  await ctx.replyWithChatAction("upload_photo").catch(() => {});
+  const photo = await profilePhoto(uid);
+  const png = await renderCard({
+    name: d.name, role: d.role, roleColor: d.color, lines: d.lines, stats: d.stats, photo,
+    footer: `Yaratildi: ${showDate(ymd(tNow()))}`,
+  });
+  const opts = { caption: d.caption, ...html, reply_markup: profileKb(uid) };
+  if (png) return ctx.replyWithPhoto(new InputFile(png, "profil.png"), opts);
+  return ctx.reply(d.caption + "\n\n" + d.stats.map(([n, l]) => `• ${l}: <b>${n}</b>`).join("\n"), { ...html, reply_markup: profileKb(uid) });
+}
+bot.command("profil", (ctx) => (ctx.chat.type === "private" ? sendProfile(ctx) : ctx.reply("Profilni botga shaxsiy chatda oching.")));
+bot.hears("👤 Profil", (ctx) => (ctx.chat.type === "private" ? sendProfile(ctx) : null));
+bot.callbackQuery("p:re", async (ctx) => {
+  await ctx.answerCallbackQuery();
+  await ctx.deleteMessage().catch(() => {});
+  return sendProfile(ctx);
+});
+
+// ───────────────────────── Adminga yozish (savol-javob) ─────────────────────────
+const msgCancelKb = () => new InlineKeyboard().text("✖️ Bekor qilish", "m:cancel");
+function startMsg(ctx) {
+  const uid = ctx.from.id;
+  if (isAdmin(uid)) return ctx.reply("Siz adminsiz. Xabarlarni 🔧 Admin → 📨 Xabarlar bo'limida ko'rasiz.");
+  if (!allAdminIds().length) return ctx.reply("Hozircha admin belgilanmagan.");
+  if (db.msgs.filter((m) => m.userId === uid && Date.now() - m.at < 86400e3).length >= 10)
+    return ctx.reply("Bugun juda ko'p xabar yuborildi. Ertaga yozing.");
+  if (!db.users[uid]) upsertUser(ctx);
+  mflow.set(uid, true);
+  return ctx.reply("✉️ Adminga savolingizni yozing (1000 belgigacha).", { reply_markup: msgCancelKb() });
+}
+bot.command("yozish", (ctx) => (ctx.chat.type === "private" ? startMsg(ctx) : null));
+bot.hears("✉️ Adminga yozish", (ctx) => (ctx.chat.type === "private" ? startMsg(ctx) : null));
+bot.callbackQuery("m:new", async (ctx) => {
+  await ctx.answerCallbackQuery();
+  return startMsg(ctx);
+});
+bot.callbackQuery("m:cancel", async (ctx) => {
+  mflow.delete(ctx.from.id);
+  rflow.delete(ctx.from.id);
+  await ctx.answerCallbackQuery({ text: "Bekor qilindi" });
+  return ctx.editMessageText("Bekor qilindi.").catch(() => {});
+});
+function msgCardText(m) {
+  const u = db.users[m.userId] ?? {};
+  return (
+    `📨 <b>Xabar #${m.id}</b>${m.status === "done" ? " ✅" : ""}\n` +
+    `👤 ${esc(u.name || m.userId)}${u.username ? " @" + esc(u.username) : ""}` +
+    (u.group ? ` · ${esc(groupName(u.group))}` : "") +
+    (u.hemis ? ` · ${u.hemis}` : "") +
+    `\n\n${esc(m.text)}` +
+    (m.reply ? `\n\n💬 <i>Javob:</i> ${esc(m.reply)}` : "")
+  );
+}
+const msgKb = (m) =>
+  new InlineKeyboard().text("↩️ Javob berish", `m:r:${m.id}`).text(m.status === "open" ? "✅ Yopish" : "✅ Yopilgan", `m:x:${m.id}`);
+bot.callbackQuery("m:list", async (ctx) => {
+  if (!isAdmin(ctx.from.id)) return ctx.answerCallbackQuery({ text: "⛔ Faqat adminlar uchun", show_alert: true });
+  await ctx.answerCallbackQuery();
+  const open = db.msgs.filter((m) => m.status === "open");
+  if (!open.length) return ctx.reply("📭 Ochiq xabarlar yo'q.");
+  for (const m of open.slice(-10)) await ctx.reply(msgCardText(m), { ...html, reply_markup: msgKb(m) });
+  if (open.length > 10) await ctx.reply(`…yana ${open.length - 10} ta eski xabar bor.`);
+});
+bot.callbackQuery(/^m:(r|x):(\d+)$/, async (ctx) => {
+  const uid = ctx.from.id;
+  if (!isAdmin(uid)) return ctx.answerCallbackQuery({ text: "⛔ Faqat adminlar uchun", show_alert: true });
+  const m = db.msgs.find((x) => x.id === Number(ctx.match[2]));
+  if (!m) return ctx.answerCallbackQuery({ text: "Xabar topilmadi", show_alert: true });
+  if (ctx.match[1] === "x") {
+    m.status = "done";
+    m.by ??= uid;
+    save();
+    await ctx.answerCallbackQuery({ text: "Yopildi" });
+    return ctx.editMessageText(msgCardText(m), { ...html, reply_markup: msgKb(m) }).catch(() => {});
+  }
+  rflow.set(uid, m.id);
+  await ctx.answerCallbackQuery();
+  return ctx.reply(`↩️ <b>#${m.id}</b> uchun javobingizni yozing:`, { ...html, reply_markup: msgCancelKb() });
+});
+async function handleMsgText(ctx) {
+  const uid = ctx.from.id;
+  if (mflow.has(uid) && ctx.chat.type === "private") {
+    mflow.delete(uid);
+    const text = ctx.message.text.trim().slice(0, 1000);
+    if (!text) return;
+    const m = { id: nextId(), userId: uid, text, at: Date.now(), status: "open" };
+    db.msgs.push(m);
+    save();
+    let sent = 0;
+    for (const a of allAdminIds()) {
+      const ok = await bot.api.sendMessage(a, msgCardText(m), { ...html, reply_markup: msgKb(m) }).then(() => true, () => false);
+      if (ok) sent++;
+    }
+    return ctx.reply(
+      sent ? "✅ Xabaringiz adminlarga yuborildi. Javob shu yerga keladi." : "😕 Xabar adminlarga yetib bormadi. Keyinroq urinib ko'ring."
+    );
+  }
+  if (rflow.has(uid) && isAdmin(uid)) {
+    const m = db.msgs.find((x) => x.id === rflow.get(uid));
+    rflow.delete(uid);
+    if (!m) return ctx.reply("Xabar topilmadi.");
+    const text = ctx.message.text.trim().slice(0, 3000);
+    const ok = await bot.api
+      .sendMessage(m.userId, `💬 <b>Admin javobi</b>\n\n${esc(text)}`, { ...html, reply_markup: new InlineKeyboard().text("✉️ Yana yozish", "m:new") })
+      .then(() => true, () => false);
+    if (!ok) return ctx.reply("😕 Javob yetib bormadi (foydalanuvchi botni bloklagan bo'lishi mumkin).");
+    m.status = "done";
+    m.by = uid;
+    m.reply = text;
+    m.repliedAt = Date.now();
+    save();
+    return ctx.reply(`✅ #${m.id} ga javob yuborildi.`);
+  }
+  return false;
+}
+
 // Admin yozgan matnlar — joriy bosqichga qarab
 bot.on("message:text", async (ctx) => {
   const uid = ctx.from.id;
+  if ((await handleMsgText(ctx)) !== false) return;
   if (aiMode.has(uid) && ctx.chat.type === "private") {
     if (!aiEnabled()) {
       aiMode.delete(uid);
@@ -1651,6 +1864,7 @@ setInterval(async () => {
 }, 30_000);
 setInterval(cleanupSent, 24 * 3600e3);
 
+web = startWeb({ db, save, nextId, isAdmin, mayGroup, parseTime, parseDate, parseDay, notifyGroup, esc, DAYS, showDate, tNow, weekKind, weekName, groupName });
 bot.catch((err) => console.error("Bot xatosi:", err.error?.description || err.message));
 process.once("SIGINT", () => { save(); bot.stop(); });
 process.once("SIGTERM", () => { save(); bot.stop(); });
