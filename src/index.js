@@ -3,7 +3,6 @@ import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
 const startWeb = () => null; // veb-panel hozircha o'chirilgan
-import { renderCard } from "./card.js";
 
 // ───────────────────────── Sozlamalar ─────────────────────────
 const TOKEN = process.env.BOT_TOKEN;
@@ -1351,21 +1350,21 @@ async function sendProfile(ctx) {
   const uid = ctx.from.id;
   if (!db.users[uid]) upsertUser(ctx);
   const d = profileData(uid, ctx.from);
-  await ctx.replyWithChatAction("upload_photo").catch(() => {});
-  const photo = await profilePhoto(uid);
-  const png = await renderCard({
-    name: d.name, role: d.role, roleColor: d.color, lines: d.lines, stats: d.stats, photo,
-    footer: `Yaratildi: ${showDate(ymd(tNow()))}`,
-  });
-  const opts = { caption: d.caption, ...html, reply_markup: profileKb(uid) };
-  if (png) return ctx.replyWithPhoto(new InputFile(png, "profil.png"), opts);
-  return ctx.reply(d.caption + "\n\n" + d.stats.map(([n, l]) => `• ${l}: <b>${n}</b>`).join("\n"), { ...html, reply_markup: profileKb(uid) });
+  const un = db.users[uid]?.username ?? ctx.from.username;
+  const text =
+    `👤 <b>Profil</b>\n\n` +
+    `Ism: <b>${esc(d.name)}</b>\n` +
+    `Rol: <b>${d.role}</b>\n` +
+    (un ? `Username: @${esc(un)}\n` : "") +
+    d.lines.filter((l) => l.startsWith("Guruh") || l.startsWith("HEMIS")).map((l) => esc(l) + "\n").join("") +
+    `\n📊 <b>Statistika</b>\n` +
+    d.stats.map(([n, l]) => `• ${l}: <b>${n}</b>`).join("\n");
+  return ctx.reply(text, { ...html, reply_markup: profileKb(uid) });
 }
 bot.command("profil", (ctx) => (ctx.chat.type === "private" ? sendProfile(ctx) : ctx.reply("Profilni botga shaxsiy chatda oching.")));
 bot.hears("👤 Profil", (ctx) => (ctx.chat.type === "private" ? sendProfile(ctx) : null));
 bot.callbackQuery("p:re", async (ctx) => {
   await ctx.answerCallbackQuery();
-  await ctx.deleteMessage().catch(() => {});
   return sendProfile(ctx);
 });
 
