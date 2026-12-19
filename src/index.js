@@ -2,7 +2,7 @@ import { Bot, InlineKeyboard, InputFile, Keyboard } from "grammy";
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
-import { startWeb } from "./web.js";
+const startWeb = () => null; // veb-panel hozircha o'chirilgan
 import { renderCard } from "./card.js";
 
 // ───────────────────────── Sozlamalar ─────────────────────────
@@ -809,8 +809,7 @@ function adminMenuKb(uid) {
       .text("📚 Dars qo'shish", "a:lesson").text("✏️ Darsni o'zgartirish", "a:chg").row()
       .text("📝 Imtihon qo'shish", "a:exam").text("📌 Topshiriq qo'shish", "a:task").row()
       .text("🎓 Sessiya sanasi", "a:session").text("📢 E'lon yuborish", "a:bc").row()
-      .text("📥 Fayldan yuklash", "a:imp").text("🗑 O'chirish", "a:del").row()
-      .text("🖥 Veb-panel", "a:web");
+      .text("📥 Fayldan yuklash", "a:imp").text("🗑 O'chirish", "a:del");
   }
   return new InlineKeyboard()
     .text("📚 Dars qo'shish", "a:lesson").text("✏️ Darsni o'zgartirish", "a:chg").row()
@@ -821,7 +820,7 @@ function adminMenuKb(uid) {
     .text("👤 Admin qo'shish", "a:admin").text("👑 Sardorlar", "a:leaders").row()
     .text("💬 Guruh chatlari", "a:chats").text("📊 Statistika", "a:stats").row()
     .text("📆 1-hafta sanasi", "a:weekref").text(`📋 Hisobot: ${db.settings.dailyReport ? "ON" : "OFF"}`, "a:rep").row()
-    .text("🖥 Veb-panel", "a:web").text(`📨 Xabarlar (${db.msgs.filter((m) => m.status === "open").length})`, "m:list").row()
+    .text(`📨 Xabarlar (${db.msgs.filter((m) => m.status === "open").length})`, "m:list").row()
     .text("✨ Premium emoji", "a:emoji").text(`🤖 AI: ${aiEnabled() ? "ON" : AI_KEY ? "OFF" : "kalit yo'q"}`, "a:ai");
 }
 const panelTitle = (uid) =>
