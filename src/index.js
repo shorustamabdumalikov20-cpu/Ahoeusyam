@@ -27,7 +27,7 @@ const DB_DIR = path.resolve("data");
 const DB_FILE = path.join(DB_DIR, "db.json");
 fs.mkdirSync(DB_DIR, { recursive: true });
 
-const emptyDb = () => ({ seq: 0, users: {}, admins: [], groups: [], lessons: [], exams: [], sessions: {}, holidays: [], roster: [], requests: [], msgs: [], att: [], polls: [], materials: [], chats: [], changes: [], tasks: [], leaders: {}, weekRef: null, settings: { dailyReport: true }, emoji: {}, ai: { usage: {} }, sent: {} });
+const emptyDb = () => ({ seq: 0, users: {}, admins: [], groups: [], lessons: [], exams: [], sessions: {}, holidays: [], roster: [], requests: [], members: {}, msgs: [], att: [], polls: [], materials: [], chats: [], changes: [], tasks: [], leaders: {}, weekRef: null, settings: { dailyReport: true }, emoji: {}, ai: { usage: {} }, sent: {} });
 let db = emptyDb();
 if (fs.existsSync(DB_FILE)) {
   try {
@@ -1529,20 +1529,36 @@ function pickKb(act) {
   return kb;
 }
 
+// ── Guruh talabalari ro'yxati (botga kirmaganlar ham): qo'lda kiritilgan + botdagilar
+function groupRoll(gid) {
+  const ms = db.members[gid] ?? [];
+  const users = groupUsers(gid);
+  const used = new Set();
+  const roll = ms.map((m) => {
+    const u = users.find((x) => !used.has(x.id) && ((m.hemis && String(x.hemis) === String(m.hemis)) || (x.name && normName(x.name) === normName(m.name))));
+    if (u) used.add(u.id);
+    return { key: u ? u.id : `m${m.id}`, name: m.name, uid: u ? u.id : null };
+  });
+  for (const u of users) if (!used.has(u.id)) roll.push({ key: u.id, name: uName(u), uid: u.id });
+  return roll.sort((x, y) => x.name.localeCompare(y.name));
+}
+const shortName = (n) => n.split(/\s+/).slice(0, 2).join(" ");
+
 // ── Reyting
 function ratingOf(gid) {
   const tasks = db.tasks.filter((t) => t.group === gid);
-  return groupUsers(gid)
-    .map((u) => {
-      const att = db.att.filter((r) => r.group === gid && r.present?.includes(u.id)).length;
+  return groupRoll(gid)
+    .map((r) => {
+      const att = db.att.filter((a) => a.group === gid && (a.present?.includes(r.key) || (r.uid != null && a.present?.includes(r.uid)))).length;
       let tk = 0;
-      for (const t of tasks) {
-        const d = t.done?.[u.id];
-        if (d) tk += d <= t.due ? 3 : 1;
-      }
-      return { u, att, tk, total: att + tk };
+      if (r.uid != null)
+        for (const t of tasks) {
+          const d = t.done?.[r.uid];
+          if (d) tk += d <= t.due ? 3 : 1;
+        }
+      return { u: { id: r.uid ?? r.key, name: r.name }, att, tk, total: att + tk };
     })
-    .sort((a, b) => b.total - a.total || uName(a.u).localeCompare(uName(b.u)));
+    .sort((x, y) => y.total - x.total || uName(x.u).localeCompare(uName(y.u)));
 }
 bot.hears("🏆 Reyting", (ctx) =>
   withGroup(ctx, (u) => {
@@ -1645,7 +1661,9 @@ bot.callbackQuery(/^x:att(?::(\d+))?$/, (ctx) =>
   entry(ctx, "att", (gid) =>
     ctx.reply(`✅ <b>Davomat</b> — ${esc(groupName(gid))}`, {
       ...html,
-      reply_markup: new InlineKeyboard().text("📝 Belgilash", `x:al:${gid}`).text("📊 Hisobot (14 kun)", `x:ar:${gid}`),
+      reply_markup: new InlineKeyboard()
+        .text("📝 Belgilash", `x:al:${gid}`).text("📊 Hisobot (14 kun)", `x:ar:${gid}`).row()
+        .text(`👥 Guruh talabalari (${groupRoll(gid).length})`, `x:gm:${gid}`),
     })
   )
 );
@@ -1662,16 +1680,16 @@ bot.callbackQuery(/^x:al:(\d+)$/, async (ctx) => {
   return ctx.reply("Qaysi dars uchun davomat?", { reply_markup: kb });
 });
 function attView(st) {
-  const students = groupUsers(st.gid).sort((a, b) => uName(a).localeCompare(uName(b)));
+  const roll = groupRoll(st.gid);
   const kb = new InlineKeyboard();
-  students.slice(0, 80).forEach((u, i) => {
-    kb.text(`${st.absent.has(u.id) ? "❌" : "✅"} ${uName(u)}`.slice(0, 30), `x:at:${u.id}`);
+  roll.slice(0, 90).forEach((r, i) => {
+    kb.text(`${st.absent.has(r.key) ? "❌" : "✅"} ${shortName(r.name)}`.slice(0, 32), `x:at:${r.key}`);
     if (i % 2) kb.row();
   });
   kb.row().text("💾 Saqlash", "x:as");
   const text =
     `✅ <b>Davomat</b> — ${esc(groupName(st.gid))}\n${esc(st.title)}\n\n` +
-    (students.length ? `Kelmaganlarni bosib ❌ qiling.\nKelmadi: <b>${st.absent.size}</b> / ${students.length}` : "Guruhda hali botdan foydalanuvchi yo'q.");
+    (roll.length ? `Kelmaganlarni bosib ❌ qiling.\nKelmadi: <b>${[...st.absent].filter((k) => roll.some((r) => r.key === k)).length}</b> / ${roll.length}` : "Guruhda talabalar yo'q.");
   return { text, kb };
 }
 bot.callbackQuery(/^x:ls:(\d+)$/, async (ctx) => {
@@ -1686,10 +1704,10 @@ bot.callbackQuery(/^x:ls:(\d+)$/, async (ctx) => {
   const v = attView(st);
   return ctx.reply(v.text, { ...html, reply_markup: v.kb });
 });
-bot.callbackQuery(/^x:at:(\d+)$/, async (ctx) => {
+bot.callbackQuery(/^x:at:(m?\d+)$/, async (ctx) => {
   const st = attSt.get(ctx.from.id);
   if (!st) return ctx.answerCallbackQuery({ text: "Sessiya tugagan, qaytadan boshlang", show_alert: true });
-  const id = Number(ctx.match[1]);
+  const id = ctx.match[1].startsWith("m") ? ctx.match[1] : Number(ctx.match[1]);
   st.absent.has(id) ? st.absent.delete(id) : st.absent.add(id);
   await ctx.answerCallbackQuery();
   const v = attView(st);
@@ -1698,7 +1716,7 @@ bot.callbackQuery(/^x:at:(\d+)$/, async (ctx) => {
 bot.callbackQuery("x:as", async (ctx) => {
   const st = attSt.get(ctx.from.id);
   if (!st || !mayGroup(ctx.from.id, st.gid)) return ctx.answerCallbackQuery({ text: "Sessiya tugagan, qaytadan boshlang", show_alert: true });
-  const students = groupUsers(st.gid).map((u) => u.id);
+  const students = groupRoll(st.gid).map((r) => r.key);
   db.att = db.att.filter((r) => !(r.lessonId === st.lid && r.date === st.date));
   db.att.push({
     id: nextId(), group: st.gid, lessonId: st.lid, date: st.date, by: ctx.from.id, at: Date.now(),
@@ -1720,8 +1738,9 @@ bot.callbackQuery(/^x:ar:(\d+)$/, async (ctx) => {
   if (!recs.length) return ctx.reply("Oxirgi 14 kunda davomat belgilanmagan.");
   const cnt = {};
   recs.forEach((r) => r.absent.forEach((id) => (cnt[id] = (cnt[id] || 0) + 1)));
+  const names = new Map(groupRoll(gid).map((r) => [String(r.key), r.name]));
   const lines = Object.entries(cnt).sort((a, b) => b[1] - a[1]).slice(0, 25)
-    .map(([id, n]) => `• ${esc(db.users[id]?.name || id)} — ${n} marta`);
+    .map(([id, n]) => `• ${esc(names.get(id) || db.users[id]?.name || id)} — ${n} marta`);
   const total = recs.reduce((s, r) => s + r.absent.length + r.present.length, 0);
   const abs = recs.reduce((s, r) => s + r.absent.length, 0);
   return ctx.reply(
@@ -1730,6 +1749,87 @@ bot.callbackQuery(/^x:ar:(\d+)$/, async (ctx) => {
     html
   );
 });
+
+
+// Guruh talabalari ro'yxatini yuritish
+bot.callbackQuery(/^x:gm(?::(\d+))?$/, (ctx) =>
+  entry(ctx, "gm", (gid) =>
+    ctx.reply(
+      `👥 <b>Guruh talabalari</b> — ${esc(groupName(gid))}\nJami: <b>${groupRoll(gid).length}</b> (shundan qo'lda kiritilgan: ${(db.members[gid] ?? []).length})\n\nDavomat shu ro'yxat bo'yicha olinadi, talaba botga kirmagan bo'lsa ham.`,
+      {
+        ...html,
+        reply_markup: new InlineKeyboard()
+          .text("➕ Ismlarni qo'shish", `x:gma:${gid}`).row()
+          .text("👁 Ro'yxat / o'chirish", `x:gml:${gid}`).text("🗑 Tozalash", `x:gmc:${gid}`),
+      }
+    )
+  )
+);
+const gmGuard = async (ctx) => {
+  if (!needStaff(ctx)) return null;
+  const gid = Number(ctx.match[1]);
+  if (!mayGroup(ctx.from.id, gid)) {
+    await ctx.answerCallbackQuery({ text: "⛔ Ruxsat yo'q", show_alert: true });
+    return null;
+  }
+  await ctx.answerCallbackQuery();
+  return gid;
+};
+bot.callbackQuery(/^x:gma:(\d+)$/, async (ctx) => {
+  const gid = await gmGuard(ctx);
+  if (gid == null) return;
+  xflow.set(ctx.from.id, { type: "members", step: "list", data: { gid } });
+  return ctx.reply(
+    "Talabalar ism-familiyasini <b>har birini yangi qatorda</b> yozing (raqam qo'ysangiz ham bo'ladi). Katta ro'yxatni bir xabarda yuborishingiz mumkin.\n\nMasalan:\n<code>1. Abdiyev Jahonmirzo\n2. Xasanova Umida</code>\n\nHEMIS ro'yxatida topilsa, ID avtomatik bog'lanadi.",
+    { ...html, reply_markup: xCancelKb() }
+  );
+});
+bot.callbackQuery(/^x:gml:(\d+)$/, async (ctx) => {
+  const gid = await gmGuard(ctx);
+  if (gid == null) return;
+  const ms = db.members[gid] ?? [];
+  if (!ms.length) return ctx.reply("Qo'lda kiritilgan talabalar yo'q.");
+  const kb = new InlineKeyboard();
+  ms.slice(0, 60).forEach((m) => kb.text(`🗑 ${shortName(m.name)}`.slice(0, 40), `x:gmd:${m.id}`).row());
+  return ctx.reply(`Ro'yxat (${ms.length}). O'chirish uchun bosing:`, { reply_markup: kb });
+});
+bot.callbackQuery(/^x:gmd:(\d+)$/, async (ctx) => {
+  const id = Number(ctx.match[1]);
+  const gid = Object.keys(db.members).map(Number).find((g) => db.members[g].some((m) => m.id === id));
+  if (gid == null || !isStaff(ctx.from.id) || !mayGroup(ctx.from.id, gid)) return ctx.answerCallbackQuery({ text: "⛔ Ruxsat yo'q", show_alert: true });
+  db.members[gid] = db.members[gid].filter((m) => m.id !== id);
+  save();
+  return ctx.answerCallbackQuery({ text: "O'chirildi" });
+});
+bot.callbackQuery(/^x:gmc:(\d+)$/, async (ctx) => {
+  const gid = await gmGuard(ctx);
+  if (gid == null) return;
+  const n = (db.members[gid] ?? []).length;
+  db.members[gid] = [];
+  save();
+  return ctx.reply(`🗑 ${n} ta talaba ro'yxatdan o'chirildi.`);
+});
+function addMembers(gid, text) {
+  const list = (db.members[gid] ??= []);
+  let added = 0, linked = 0;
+  const unmatched = [];
+  for (const raw of text.split(/\r?\n/).slice(0, 150)) {
+    const line = raw.replace(/^\s*\d+\s*[.)\-:]*\s*/, "").trim();
+    if (line.length < 4) continue;
+    const found = findStudents(line);
+    let hit = null;
+    if (found?.length === 1) hit = found[0];
+    else if (found?.length > 1) hit = found.find((f) => normName(f.name) === normName(line)) ?? null;
+    const name = hit ? hit.name : line.slice(0, 80);
+    if (list.some((m) => (hit && m.hemis === hit.hemis) || normName(m.name) === normName(name))) continue;
+    list.push({ id: nextId(), name, hemis: hit?.hemis ?? null });
+    added++;
+    if (hit) linked++;
+    else unmatched.push(line);
+  }
+  save();
+  return { added, linked, unmatched };
+}
 
 // So'rovnoma
 bot.callbackQuery(/^x:poll(?::(\d+))?$/, (ctx) =>
@@ -1894,6 +1994,16 @@ async function handleXText(ctx) {
     xflow.delete(uid);
     return launchPoll(ctx, f, opts);
   }
+  if (f.type === "members") {
+    xflow.delete(uid);
+    const r = addMembers(f.data.gid, ctx.message.text);
+    if (!r.added) return ctx.reply("Hech narsa qo'shilmadi. Ismlarni har birini yangi qatorda yozing.");
+    return ctx.reply(
+      `✅ Qo'shildi: <b>${r.added}</b> ta (HEMIS bilan bog'langan: ${r.linked})\nJami guruhda: <b>${groupRoll(f.data.gid).length}</b>` +
+        (r.unmatched.length ? `\n\nHEMIS ro'yxatida topilmaganlar (ism shu holicha saqlandi):\n` + r.unmatched.slice(0, 10).map(esc).join("\n") : ""),
+      html
+    );
+  }
   if (f.type === "mat" && f.step === "title") {
     f.data.title = text.slice(0, 120);
     f.step = "file";
@@ -2040,7 +2150,7 @@ bot.on("message:text", async (ctx) => {
       const e = { id: nextId(), group: d.group, date: d.date, time: d.time, subject: d.subject, room: optional(text), kind: "" };
       db.exams.push(e);
       save();
-      return done(`✅ Imtihon qo'shildi:\n${showDate(e.date)} ${e.time} — ${esc(e.subject)}`);
+            return done(`✅ Imtihon qo'shildi:\n${showDate(e.date)} ${e.time} — ${esc(e.subject)}`);
     }
 
     case "session:from": {
